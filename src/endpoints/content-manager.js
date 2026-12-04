@@ -13,7 +13,8 @@ import { write } from '../character-card-parser.js';
 import { serverDirectory } from '../server-directory.js';
 import { Jimp, JimpMime } from '../jimp.js';
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
-import { getChubAuthHeaders } from './external-accounts.js';
+import { getBotBooruAuthHeaders, getChubAuthHeaders } from './external-accounts.js';
+import { convertWorldInfoToCharacterBook } from './worldinfo.js';
 
 const contentDirectory = path.join(serverDirectory, 'default/content');
 const scaffoldDirectory = path.join(serverDirectory, 'default/scaffold');
@@ -455,6 +456,33 @@ async function downloadChubCharacter(id, authHeaders = {}) {
     const metadata = await result.json();
     const { definition, topics } = metadata.node;
 
+    let characterBook = definition.embedded_lorebook;
+    const hasEmbeddedEntries = Array.isArray(characterBook?.entries) && characterBook.entries.length > 0;
+    const relatedLorebooks = Array.isArray(metadata.node?.related_lorebooks) ? metadata.node.related_lorebooks : [];
+
+    if (!hasEmbeddedEntries && relatedLorebooks.length > 0) {
+        const relatedId = relatedLorebooks[0];
+        try {
+            const loreUrl = `https://api.chub.ai/api/v4/projects/${encodeURIComponent(String(relatedId))}/repository/files/raw%252Fsillytavern_raw.json/raw`;
+            const loreResponse = await fetch(loreUrl, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT, ...authHeaders },
+            });
+            if (loreResponse.ok) {
+                /** @type {any} */
+                const loreJson = await loreResponse.json();
+                const fallbackName = String(loreJson?.name || `${definition.name || projectName}'s Lorebook`).trim();
+                if (Array.isArray(loreJson?.entries) && loreJson.entries.length > 0) {
+                    characterBook = { ...loreJson, name: fallbackName };
+                } else if (loreJson?.entries && typeof loreJson.entries === 'object' && Object.keys(loreJson.entries).length > 0) {
+                    characterBook = convertWorldInfoToCharacterBook(fallbackName, loreJson.entries);
+                }
+            }
+        } catch (error) {
+            console.warn(`Failed to fetch related Chub lorebook ${relatedId} for ${id}:`, error);
+        }
+    }
+
     /** @type {TavernCardV2} */
     const characterCard = {
         data: {
@@ -471,7 +499,7 @@ async function downloadChubCharacter(id, authHeaders = {}) {
             tags: topics,
             creator: creatorName,
             character_version: '',
-            character_book: definition.embedded_lorebook,
+            character_book: characterBook,
             extensions: definition.extensions,
         },
         spec: 'chara_card_v2',
@@ -497,6 +525,76 @@ async function downloadChubCharacter(id, authHeaders = {}) {
     const fileType = 'image/png';
 
     return { buffer, fileName, fileType };
+}
+
+/**
+ * Extracts a BotBooru character post ID from a BotBooru URL.
+ * @param {string} url Candidate BotBooru URL
+ * @returns {string | null} Numeric post ID or null
+ */
+export function parseBotBooruUrl(url) {
+    try {
+        const urlObj = new URL(url);
+        const host = urlObj.hostname.toLowerCase();
+        if (host !== 'botbooru.com' && !host.endsWith('.botbooru.com')) {
+            return null;
+        }
+        const match = urlObj.pathname.match(/^\/(?:character|download\/(?:png|json))\/(\d+)(?:[/?#-]|$)/i);
+        return match ? match[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Downloads a character PNG card (including embedded/linked lorebooks) from BotBooru.
+ * @param {string} id BotBooru numeric post ID
+ * @param {Record<string, string>} [authHeaders] Optional Bearer authorization headers
+ * @returns {Promise<{buffer: Buffer, fileName: string, fileType: string}>}
+ */
+async function downloadBotBooruCharacter(id, authHeaders = {}) {
+    const result = await fetch(`https://botbooru.com/download/png/${encodeURIComponent(String(id))}`, {
+        method: 'GET',
+        headers: {
+            'Accept': 'image/png,image/*,*/*;q=0.8',
+            'User-Agent': USER_AGENT,
+            ...authHeaders,
+        },
+    });
+
+    if (!result.ok) {
+        const text = await result.text();
+        console.error('BotBooru returned error', result.statusText, text);
+        throw new Error(`Failed to download BotBooru character (HTTP ${result.status})`);
+    }
+
+    const buffer = Buffer.from(await result.arrayBuffer());
+    const contentType = (result.headers.get('content-type') || 'image/png').split(';')[0].trim();
+    const isPngMagic = buffer.length >= 4 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    if (!contentType.startsWith('image/') && !isPngMagic) {
+        throw new Error('BotBooru did not return a valid character card image');
+    }
+
+    const disposition = result.headers.get('content-disposition') || '';
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+    let rawFileName = '';
+    if (utf8Match?.[1]) {
+        try {
+            rawFileName = decodeURIComponent(utf8Match[1]);
+        } catch {
+            rawFileName = utf8Match[1];
+        }
+    } else if (plainMatch?.[1]) {
+        rawFileName = plainMatch[1];
+    }
+
+    let fileName = sanitize(rawFileName || `botbooru-${id}.png`) || `botbooru-${id}.png`;
+    if (!fileName.toLowerCase().endsWith('.png')) {
+        fileName = `${fileName}.png`;
+    }
+
+    return { buffer, fileName, fileType: contentType.startsWith('image/') ? contentType : 'image/png' };
 }
 
 /**
@@ -988,6 +1086,7 @@ router.post('/importURL', async (request, response) => {
         let type;
 
         const isChub = host.includes('chub.ai') || host.includes('characterhub.org');
+        const isBotBooru = host === 'botbooru.com' || host.endsWith('.botbooru.com');
         const isJannnyContent = host.includes('janitorai');
         const isPygmalionContent = host.includes('pygmalion.chat');
         const isAICharacterCardsContent = host.includes('aicharactercards.com');
@@ -1032,6 +1131,16 @@ router.post('/importURL', async (request, response) => {
             } else {
                 return response.sendStatus(404);
             }
+        } else if (isBotBooru) {
+            const botBooruId = parseBotBooruUrl(url);
+            if (!botBooruId) {
+                return response.sendStatus(404);
+            }
+
+            const botBooruAuthHeaders = getBotBooruAuthHeaders(request.user?.directories);
+            type = 'character';
+            console.info('Downloading BotBooru character:', botBooruId);
+            result = await downloadBotBooruCharacter(botBooruId, botBooruAuthHeaders);
         } else if (isRisu) {
             const uuid = parseRisuUrl(url);
             if (!uuid) {

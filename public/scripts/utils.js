@@ -2993,9 +2993,10 @@ export function setupScrollToTop({ scrollContainerId, buttonId, drawerId, visibi
  * @param {string} url URL or UUID of the content to import.
  * @param {Object} [options={}] Options object.
  * @param {string|null} [options.preserveFileName=null] Optional file name to use for the imported content.
- * @returns {Promise<void>} A promise that resolves when the import is complete.
+ * @param {boolean} [options.autoImportLorebook=false] Automatically import embedded character lorebook into World Info.
+ * @returns {Promise<{ ok: boolean, type?: string | null, fileName?: string, avatarFileNames?: string[], error?: string }>} Import result summary.
  */
-export async function importFromExternalUrl(url, { preserveFileName = null } = {}) {
+export async function importFromExternalUrl(url, { preserveFileName = null, autoImportLorebook = false } = {}) {
     let request;
 
     if (isValidUrl(url)) {
@@ -3017,12 +3018,14 @@ export async function importFromExternalUrl(url, { preserveFileName = null } = {
     if (!request.ok) {
         toastr.info(request.statusText, 'Custom content import failed');
         console.error('Custom content import failed', request.status, request.statusText);
-        return;
+        return { ok: false, error: request.statusText };
     }
 
     const data = await request.blob();
     const customContentType = request.headers.get('X-Custom-Content-Type');
-    let fileName = request.headers.get('Content-Disposition').split('filename=')[1].replace(/"/g, '');
+    const contentDisposition = request.headers.get('Content-Disposition') || '';
+    const fileNamePart = contentDisposition.split('filename=')[1] || 'character.png';
+    let fileName = fileNamePart.replace(/"/g, '').trim();
     const file = new File([data], fileName, { type: data.type });
 
     const extraData = new Map();
@@ -3031,9 +3034,10 @@ export async function importFromExternalUrl(url, { preserveFileName = null } = {
         extraData.set(file, preserveFileName);
     }
 
+    let avatarFileNames = [];
     switch (customContentType) {
         case 'character':
-            await processDroppedFiles([file], extraData);
+            avatarFileNames = await processDroppedFiles([file], extraData, { autoImportLorebook });
             break;
         case 'lorebook':
             await importWorldInfo(file);
@@ -3041,8 +3045,10 @@ export async function importFromExternalUrl(url, { preserveFileName = null } = {
         default:
             toastr.warning('Unknown content type');
             console.error('Unknown content type', customContentType);
-            break;
+            return { ok: false, type: customContentType, error: 'Unknown content type' };
     }
+
+    return { ok: true, type: customContentType, fileName, avatarFileNames };
 }
 
 /**

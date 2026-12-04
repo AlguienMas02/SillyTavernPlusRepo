@@ -5769,6 +5769,67 @@ export async function importEmbeddedWorldInfo(skipPopup = false) {
     setWorldInfoButtonClass(chid, true);
 }
 
+/**
+ * Automatically imports and links an embedded character_book into World Info for an imported character.
+ * @param {string} avatarFileName Character avatar filename
+ * @returns {Promise<string | null>} Saved World Info name if imported, otherwise null
+ */
+export async function importEmbeddedWorldInfoForCharacter(avatarFileName) {
+    if (!avatarFileName) {
+        return null;
+    }
+
+    const chid = characters.findIndex(character => character.avatar === avatarFileName);
+    if (chid === -1) {
+        return null;
+    }
+
+    const character = characters[chid];
+    const characterBook = character?.data?.character_book;
+    if (!characterBook || !Array.isArray(characterBook.entries) || characterBook.entries.length === 0) {
+        return null;
+    }
+
+    if (!Array.isArray(world_names)) {
+        await updateWorldInfoList();
+    }
+
+    const baseBookName = String(characterBook.name || `${character.name}'s Lorebook`).trim() || `${character.name}'s Lorebook`;
+    const existingNames = Array.isArray(world_names) ? world_names : [];
+    const bookName = getUniqueName(baseBookName, name => existingNames.includes(name)) || baseBookName;
+
+    const convertedBook = convertCharacterBook(characterBook);
+    await saveWorldInfo(bookName, convertedBook, true);
+    await updateWorldInfoList();
+
+    const mergeResponse = await fetch('/api/characters/merge-attributes', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({
+            avatar: character.avatar,
+            data: {
+                extensions: {
+                    world: bookName,
+                },
+            },
+        }),
+    });
+
+    if (!mergeResponse.ok) {
+        throw new Error(`Failed to link lorebook '${bookName}' to character (HTTP ${mergeResponse.status})`);
+    }
+
+    await getOneCharacter(character.avatar);
+    accountStorage.setItem(`AlertWI_${character.avatar}`, 'true');
+
+    if (String(this_chid) === String(chid)) {
+        $('#character_world').val(bookName);
+        setWorldInfoButtonClass(chid, true);
+    }
+
+    return bookName;
+}
+
 export function onWorldInfoChange(args, text) {
     if (args !== '__notSlashCommand__') { // if it's a slash command
         const silent = isTrueBoolean(args.silent);

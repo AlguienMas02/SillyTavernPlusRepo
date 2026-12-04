@@ -388,7 +388,11 @@ async function loginBotBooru(identifier, password) {
 
     try {
         const verified = await verifyBotBooru(accessToken);
-        return { token: verified.token, username: verified.username || identifier };
+        return {
+            token: verified.token,
+            username: verified.username || identifier,
+            externalUserId: verified.externalUserId ?? null,
+        };
     } catch (error) {
         if (error instanceof ExternalAccountError && error.expired) {
             throw error;
@@ -396,6 +400,7 @@ async function loginBotBooru(identifier, password) {
         return {
             token: accessToken,
             username: String(json?.username || identifier).trim(),
+            externalUserId: json?.id ?? json?.user_id ?? null,
         };
     }
 }
@@ -403,7 +408,7 @@ async function loginBotBooru(identifier, password) {
 /**
  * Verifies a BotBooru Bearer JWT token.
  * @param {string} rawToken Token to verify
- * @returns {Promise<{ token: string, username: string }>} Normalized token and username
+ * @returns {Promise<{ token: string, username: string, externalUserId: string | number | null }>} Normalized token, username, and external user id
  */
 async function verifyBotBooru(rawToken) {
     const token = normalizeToken(rawToken, ['Bearer ', 'access_token=', 'token=']);
@@ -428,8 +433,9 @@ async function verifyBotBooru(rawToken) {
         throwForUpstreamStatus(response, json, text, 'BotBooru', { isVerify: true });
     }
 
+    const externalUserId = json?.id ?? json?.user_id ?? null;
     const username = String(json?.username || json?.name || json?.handle || json?.email || '').trim();
-    const hasIdentity = Boolean(username || json?.id || json?.user_id);
+    const hasIdentity = Boolean(username || externalUserId !== null);
 
     if (!json || !hasIdentity) {
         throw new ExternalAccountError('BotBooru session token is invalid or has expired.', {
@@ -439,7 +445,7 @@ async function verifyBotBooru(rawToken) {
         });
     }
 
-    return { token, username: username || 'BotBooru User' };
+    return { token, username: username || 'BotBooru User', externalUserId };
 }
 
 const PROVIDER_CONFIG = {
@@ -487,6 +493,7 @@ function createDefaultAccountState(provider) {
         provider,
         linked: false,
         username: '',
+        externalUserId: null,
         authMode: null,
         hasSavedCredentials: false,
         lastVerifiedAt: null,
@@ -587,6 +594,7 @@ export function readExternalAccountsStatus(directories) {
             ...base,
             linked: true,
             username: typeof stored.username === 'string' ? stored.username : '',
+            externalUserId: stored.externalUserId ?? null,
             authMode: stored.authMode === 'credentials' || stored.authMode === 'token' ? stored.authMode : 'token',
             hasSavedCredentials,
             lastVerifiedAt: typeof stored.lastVerifiedAt === 'string' ? stored.lastVerifiedAt : null,
@@ -672,7 +680,7 @@ export async function refreshProviderSession(directories, provider, credentialsO
     }
 
     try {
-        const { token, username } = await config.login(identifier, password);
+        const { token, username, externalUserId = null } = await config.login(identifier, password);
         replaceSecretKey(secretManager, config.tokenKey, token, username || identifier);
 
         const shouldSaveCredentials = Boolean(credentialsOverride?.saveCredentials);
@@ -688,6 +696,7 @@ export async function refreshProviderSession(directories, provider, credentialsO
         return updateProviderMetadata(directories, config.id, {
             linked: true,
             username,
+            externalUserId,
             authMode: 'credentials',
             hasSavedCredentials: Boolean(secretManager.readSecret(config.credentialsKey)),
             lastVerifiedAt: new Date().toISOString(),
@@ -731,6 +740,519 @@ export function getChubAuthHeaders(directories) {
         console.warn('Failed to read Chub auth headers:', error);
         return {};
     }
+}
+
+/**
+ * Returns BotBooru authentication headers for the user's saved token, if linked.
+ * @param {import('../users.js').UserDirectoryList} [directories] User directories
+ * @returns {Record<string, string>} Auth headers or empty object
+ */
+export function getBotBooruAuthHeaders(directories) {
+    if (!directories?.root) {
+        return {};
+    }
+
+    try {
+        const secretManager = new SecretManager(directories);
+        const token = secretManager.readSecret(SECRET_KEYS.BOTBOORU_TOKEN);
+        if (!token) {
+            return {};
+        }
+
+        return {
+            'Authorization': `Bearer ${token}`,
+        };
+    } catch (error) {
+        console.warn('Failed to read BotBooru auth headers:', error);
+        return {};
+    }
+}
+
+/**
+ * Normalizes a Chub.ai search node into a lightweight favorite card descriptor.
+ * @param {any} node Raw node object from Chub.ai search API
+ * @returns {object | null} Normalized favorite card item or null if invalid
+ */
+export function normalizeChubFavoriteNode(node) {
+    if (!node || typeof node !== 'object') {
+        return null;
+    }
+
+    const fullPath = String(node.fullPath || '').trim();
+    if (!fullPath) {
+        return null;
+    }
+
+    const projectSpace = String(node.projectSpace || 'characters').toLowerCase();
+    if (projectSpace !== 'characters') {
+        return null;
+    }
+
+    const creator = fullPath.includes('/') ? fullPath.split('/')[0] : '';
+    const imageUrl = String(node.avatar_url || node.max_res_url || '').trim();
+    const relatedLorebooks = Array.isArray(node.related_lorebooks) ? node.related_lorebooks : [];
+
+    return {
+        id: String(node.id ?? fullPath),
+        provider: EXTERNAL_PROVIDERS.CHUB,
+        name: String(node.name || fullPath).trim(),
+        creator,
+        importTarget: fullPath,
+        imageUrl,
+        siteUrl: `https://chub.ai/characters/${fullPath}`,
+        hasLorebook: relatedLorebooks.length > 0,
+        tags: Array.isArray(node.topics) ? node.topics.filter(Boolean).slice(0, 8) : [],
+    };
+}
+
+/**
+ * Normalizes a BotBooru favorite post into a lightweight favorite card descriptor.
+ * Excludes standalone lorebook favorites so only character cards are listed.
+ * @param {any} post Raw post object from BotBooru favorites API
+ * @returns {object | null} Normalized favorite card item or null if not a character card
+ */
+export function normalizeBotBooruFavoritePost(post) {
+    if (!post || typeof post !== 'object') {
+        return null;
+    }
+
+    if (String(post.kind || '').toLowerCase() === 'lorebook') {
+        return null;
+    }
+
+    const id = post.id != null ? String(post.id).trim() : '';
+    if (!id) {
+        return null;
+    }
+
+    const rawName = String(post.meta_name || post.character_name || '').trim();
+    const creator = String(post.uploader_name || post.uploader_username || post.author || '').trim();
+    const filename = String(post.filename || '').trim();
+    const imageUrl = filename ? `https://botbooru.com/images/preview/640/${encodeURIComponent(filename)}` : '';
+    const linkedLorebooks = Array.isArray(post.linked_lorebooks) ? post.linked_lorebooks : [];
+    const tags = Array.isArray(post.tags)
+        ? post.tags.map(tag => (typeof tag === 'string' ? tag : tag?.name)).filter(Boolean).slice(0, 8)
+        : [];
+
+    return {
+        id,
+        provider: EXTERNAL_PROVIDERS.BOTBOORU,
+        name: rawName || `Character #${id}`,
+        creator,
+        importTarget: `https://botbooru.com/character/${id}`,
+        imageUrl,
+        siteUrl: `https://botbooru.com/character/${id}`,
+        hasLorebook: Boolean(post.has_lorebook || linkedLorebooks.length > 0),
+        tags,
+    };
+}
+
+/**
+ * Checks whether an image URL is permitted for a provider's thumbnail proxy.
+ * @param {string} provider Provider identifier
+ * @param {string} rawUrl Candidate thumbnail URL
+ * @returns {URL | null} Parsed URL if allowed, otherwise null
+ */
+export function validateThumbnailUrlForProvider(provider, rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') {
+        return null;
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return null;
+    }
+
+    if (parsed.protocol !== 'https:') {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const allowedHosts = provider === EXTERNAL_PROVIDERS.CHUB
+        ? ['chub.ai', 'avatars.charhub.io', 'charhub.io']
+        : provider === EXTERNAL_PROVIDERS.BOTBOORU
+            ? ['botbooru.com']
+            : [];
+
+    const isAllowed = allowedHosts.some(domain => host === domain || host.endsWith(`.${domain}`));
+    return isAllowed ? parsed : null;
+}
+
+/**
+ * Fetches favorite character cards from Chub.ai for the linked account.
+ * @param {string} token Chub session token
+ * @param {{ page?: number, limit?: number }} [options] Pagination options
+ * @returns {Promise<{ items: object[], page: number, limit: number, total: number | null, hasMore: boolean }>} Favorites page
+ */
+async function fetchChubFavorites(token, { page = 1, limit = 24 } = {}) {
+    const params = new URLSearchParams({
+        first: String(limit),
+        page: String(page),
+        namespace: 'characters',
+        my_favorites: 'true',
+        nsfw: 'true',
+        nsfl: 'true',
+        chub: 'true',
+        count: 'true',
+        include_forks: 'true',
+    });
+
+    const response = await fetchWithTimeout(`https://gateway.chub.ai/search?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': USER_AGENT,
+            'samwise': token,
+            'CH-API-KEY': token,
+        },
+        body: '{}',
+    });
+
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        throwForUpstreamStatus(response, json, text, 'Chub.ai', { isVerify: true });
+    }
+
+    const nodes = Array.isArray(json?.data?.nodes)
+        ? json.data.nodes
+        : (Array.isArray(json?.nodes) ? json.nodes : []);
+    const total = Number.isFinite(Number(json?.data?.count)) ? Number(json.data.count) : null;
+    const items = nodes.map(normalizeChubFavoriteNode).filter(Boolean);
+    const hasMore = total !== null ? page * limit < total : nodes.length >= limit;
+
+    return { items, page, limit, total, hasMore };
+}
+
+/**
+ * Fetches favorite character cards from BotBooru for the linked account.
+ * @param {string} token BotBooru Bearer token
+ * @param {string | number | null} externalUserId Cached external user id
+ * @param {{ page?: number, limit?: number }} [options] Pagination options
+ * @returns {Promise<{ items: object[], page: number, limit: number, total: number | null, hasMore: boolean, externalUserId: string | number | null }>} Favorites page
+ */
+async function fetchBotBooruFavorites(token, externalUserId, { page = 1, limit = 24 } = {}) {
+    let resolvedUserId = externalUserId;
+    if (resolvedUserId === null || resolvedUserId === undefined || resolvedUserId === '') {
+        const verified = await verifyBotBooru(token);
+        resolvedUserId = verified.externalUserId;
+    }
+
+    if (resolvedUserId === null || resolvedUserId === undefined || resolvedUserId === '') {
+        throw new ExternalAccountError('Could not determine BotBooru user ID for this account. Please verify your account again.', {
+            statusCode: 400,
+            code: 'MISSING_USER_ID',
+        });
+    }
+
+    const params = new URLSearchParams({
+        page: String(page),
+        per_page: String(limit),
+        hide_ai: 'false',
+    });
+
+    const response = await fetchWithTimeout(`https://botbooru.com/api/users/${encodeURIComponent(String(resolvedUserId))}/favorites?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+            'Accept': 'application/json',
+            'User-Agent': USER_AGENT,
+            'Authorization': `Bearer ${token}`,
+        },
+    });
+
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        if (response.status === 403) {
+            const detail = extractUpstreamError(json, text, '');
+            if (/hide|private|hidden/i.test(detail)) {
+                throw new ExternalAccountError(detail, {
+                    statusCode: 403,
+                    code: 'FAVORITES_HIDDEN',
+                });
+            }
+        }
+        throwForUpstreamStatus(response, json, text, 'BotBooru', { isVerify: true });
+    }
+
+    const rawItems = Array.isArray(json)
+        ? json
+        : (Array.isArray(json?.items) ? json.items : []);
+    const total = Array.isArray(json)
+        ? rawItems.length
+        : (Number.isFinite(Number(json?.total)) ? Number(json.total) : null);
+    const items = rawItems.map(normalizeBotBooruFavoritePost).filter(Boolean);
+    const hasMore = total !== null ? page * limit < total : rawItems.length >= limit;
+
+    return { items, page, limit, total, hasMore, externalUserId: resolvedUserId };
+}
+
+/**
+ * Normalizes a Chub.ai chat list entry into a lightweight descriptor for the UI.
+ * @param {any} chat Raw chat object from Chub /api/core/chats
+ * @returns {object | null} Normalized chat descriptor or null if invalid
+ */
+export function normalizeChubChatItem(chat) {
+    if (!chat || typeof chat !== 'object' || chat.id == null) {
+        return null;
+    }
+
+    const id = String(chat.id).trim();
+    if (!id) {
+        return null;
+    }
+
+    const primaryCharId = chat.character_id != null ? String(chat.character_id) : '';
+    const activeChar = (primaryCharId && chat.characters?.[primaryCharId])
+        || (chat.characters && Object.values(chat.characters)[0])
+        || null;
+    const removedChar = (primaryCharId && chat.removed_characters?.[primaryCharId])
+        || (chat.removed_characters && Object.values(chat.removed_characters)[0])
+        || null;
+    const charMeta = activeChar || removedChar || {};
+
+    const characterName = String(charMeta.name || chat.character_name || '').trim() || 'Character';
+    const characterFullPath = String(charMeta.full_path || charMeta.fullPath || '').trim();
+    const imageUrl = String(charMeta.avatar_url || charMeta.avatar || charMeta.max_res_url || '').trim();
+    const title = String(chat.name || '').trim() || characterName;
+    const messageCount = Number.isFinite(Number(chat.chat_count)) ? Number(chat.chat_count) : null;
+
+    return {
+        id,
+        provider: EXTERNAL_PROVIDERS.CHUB,
+        title,
+        characterId: primaryCharId,
+        characterFullPath,
+        characterName,
+        imageUrl,
+        messageCount,
+        updatedAt: chat.updated_at || chat.created_at || null,
+        summary: String(chat.summary || '').trim(),
+        characterDeleted: Boolean(!activeChar && removedChar),
+    };
+}
+
+/**
+ * Converts a Chub v2 chat payload ({ chat, chatMessages }) into SillyTavern JSONL text and metadata.
+ * @param {any} chatPayload Chub chat v2 payload
+ * @param {{ userName?: string }} [options] Conversion options
+ * @returns {{ jsonl: string, chatId: string, title: string, characterId: string, characterFullPath: string, characterName: string, characterDeleted: boolean, messageCount: number }}
+ */
+export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You' } = {}) {
+    const chat = chatPayload?.chat;
+    const chatMessages = chatPayload?.chatMessages;
+
+    if (!chat || typeof chat !== 'object' || !chatMessages || typeof chatMessages !== 'object') {
+        throw new ExternalAccountError('Chub.ai returned an invalid chat payload.', {
+            statusCode: 502,
+            code: 'UPSTREAM_ERROR',
+        });
+    }
+
+    const primaryCharId = chat.character_id != null ? String(chat.character_id) : '';
+    const activeChar = (primaryCharId && chat.characters?.[primaryCharId])
+        || (chat.characters && Object.values(chat.characters)[0])
+        || null;
+    const removedChar = (primaryCharId && chat.removed_characters?.[primaryCharId])
+        || (chat.removed_characters && Object.values(chat.removed_characters)[0])
+        || null;
+    const primaryChar = activeChar || removedChar || {};
+
+    const characterName = String(primaryChar.name || 'Character').trim() || 'Character';
+    const characterFullPath = String(primaryChar.full_path || primaryChar.fullPath || '').trim();
+    const title = String(chat.name || '').trim() || characterName;
+
+    const allMessages = Object.values(chatMessages)
+        .filter(msg => msg && typeof msg === 'object' && msg.id != null)
+        .sort((a, b) => Number(a.id) - Number(b.id));
+
+    // Group sibling bot swipes by parent_id so alternative regenerations are preserved
+    /** @type {Map<string, any[]>} */
+    const botSiblingsByParent = new Map();
+    for (const msg of allMessages) {
+        if (!msg.is_bot) {
+            continue;
+        }
+        const parentKey = msg.parent_id != null ? String(msg.parent_id) : '__root__';
+        if (!botSiblingsByParent.has(parentKey)) {
+            botSiblingsByParent.set(parentKey, []);
+        }
+        botSiblingsByParent.get(parentKey).push(msg);
+    }
+
+    const mainMessages = allMessages.filter(msg => Boolean(msg.is_main));
+    const header = {
+        user_name: userName,
+        character_name: characterName,
+        create_date: chat.created_at || new Date().toISOString(),
+        chat_metadata: {
+            chub_chat_id: String(chat.id ?? ''),
+            ...(primaryCharId ? { chub_character_id: primaryCharId } : {}),
+            ...(characterFullPath ? { chub_full_path: characterFullPath } : {}),
+        },
+    };
+
+    const lines = [JSON.stringify(header)];
+
+    for (const msg of mainMessages) {
+        const isBot = Boolean(msg.is_bot);
+        const speakerMeta = isBot
+            ? (chat.characters?.[msg.speaker_id] || chat.removed_characters?.[msg.speaker_id] || primaryChar)
+            : null;
+        const speakerName = isBot
+            ? (String(speakerMeta?.name || characterName).trim() || characterName)
+            : userName;
+
+        const content = String(msg.message ?? '');
+        let swipes = [content];
+        let swipeId = 0;
+
+        if (isBot) {
+            const parentKey = msg.parent_id != null ? String(msg.parent_id) : '__root__';
+            const siblings = botSiblingsByParent.get(parentKey) || [msg];
+            if (siblings.length > 1) {
+                swipes = siblings.map(sibling => String(sibling.message ?? ''));
+                const foundIdx = siblings.findIndex(sibling => String(sibling.id) === String(msg.id));
+                swipeId = foundIdx >= 0 ? foundIdx : 0;
+            }
+        }
+
+        lines.push(JSON.stringify({
+            name: speakerName,
+            is_user: !isBot,
+            is_system: false,
+            send_date: msg.created_at || new Date().toISOString(),
+            mes: content,
+            swipes,
+            swipe_id: swipeId,
+        }));
+    }
+
+    return {
+        jsonl: lines.join('\n'),
+        chatId: String(chat.id ?? ''),
+        title,
+        characterId: primaryCharId,
+        characterFullPath,
+        characterName,
+        characterDeleted: Boolean(!activeChar && removedChar),
+        messageCount: mainMessages.length,
+    };
+}
+
+/**
+ * Fetches the authenticated user's chats from Chub.ai.
+ * @param {string} token Chub session token
+ * @param {{ cursor?: string | null, limit?: number }} [options] Pagination options
+ * @returns {Promise<{ items: object[], cursor: string | null, hasMore: boolean }>} Chats page
+ */
+async function fetchChubChats(token, { cursor = null, limit = 20 } = {}) {
+    const params = new URLSearchParams({
+        count: 'false',
+        include_closed: 'true',
+        limit: String(limit),
+        sort_by: 'updated_at',
+        asc: 'false',
+    });
+    if (cursor) {
+        params.set('cursor', String(cursor));
+    }
+
+    const response = await fetchWithTimeout(`https://ro.chub.ai/api/core/chats?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+            'Accept': 'application/json',
+            'User-Agent': USER_AGENT,
+            'samwise': token,
+            'CH-API-KEY': token,
+        },
+    });
+
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        throwForUpstreamStatus(response, json, text, 'Chub.ai', { isVerify: true });
+    }
+
+    const rawChats = Array.isArray(json?.chats) ? json.chats : [];
+    const items = rawChats.map(normalizeChubChatItem).filter(Boolean);
+    const nextCursor = json?.cursor != null && json.cursor !== '' ? String(json.cursor) : null;
+    const hasMore = Boolean(nextCursor && rawChats.length >= limit);
+
+    return { items, cursor: nextCursor, hasMore };
+}
+
+/**
+ * Fetches a full Chub.ai v2 chat (backfilling any unloaded message bodies) and converts it to JSONL.
+ * @param {string} token Chub session token
+ * @param {string} chatId Chub chat ID
+ * @param {{ userName?: string }} [options] Export options
+ * @returns {Promise<ReturnType<typeof buildSillyTavernJsonlFromChubChat>>} Exported JSONL and character metadata
+ */
+async function fetchChubChatExport(token, chatId, { userName = 'You' } = {}) {
+    const headers = {
+        'Accept': 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': USER_AGENT,
+        'samwise': token,
+        'CH-API-KEY': token,
+    };
+
+    const url = `https://gateway.chub.ai/api/core/chats/v2/${encodeURIComponent(String(chatId))}?include_messages=true&include_config=true&include_meta=true`;
+    const response = await fetchWithTimeout(url, { method: 'GET', headers });
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        throwForUpstreamStatus(response, json, text, 'Chub.ai', { isVerify: true });
+    }
+
+    const chatMessages = { ...(json?.chatMessages || {}) };
+    const missingIds = Object.keys(chatMessages)
+        .map(id => Number(id))
+        .filter(id => Number.isFinite(id) && (chatMessages[id]?.message == null || chatMessages[id]?.message === ''));
+
+    if (missingIds.length > 0) {
+        const contentUrl = `https://gateway.chub.ai/api/core/chats/v2/${encodeURIComponent(String(chatId))}/messages/content`;
+        const contentResp = await fetchWithTimeout(contentUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ ids: missingIds }),
+        });
+        const { json: contentJson } = await parseJsonSafe(contentResp);
+        if (contentResp.ok && contentJson?.messages && typeof contentJson.messages === 'object') {
+            for (const [idKey, msgText] of Object.entries(contentJson.messages)) {
+                if (chatMessages[idKey]) {
+                    chatMessages[idKey] = {
+                        ...chatMessages[idKey],
+                        message: msgText,
+                    };
+                }
+            }
+        }
+    }
+
+    const converted = buildSillyTavernJsonlFromChubChat(
+        { ...json, chatMessages },
+        { userName },
+    );
+
+    // Resolve character fullPath by numeric character ID if omitted in chat metadata
+    if (!converted.characterFullPath && converted.characterId && !converted.characterDeleted) {
+        try {
+            const charResp = await fetchWithTimeout(
+                `https://gateway.chub.ai/api/characters/${encodeURIComponent(converted.characterId)}`,
+                { method: 'GET', headers },
+            );
+            const { json: charJson } = await parseJsonSafe(charResp);
+            const resolvedPath = String(charJson?.node?.fullPath || '').trim();
+            if (charResp.ok && resolvedPath) {
+                converted.characterFullPath = resolvedPath;
+            }
+        } catch (error) {
+            console.warn(`Failed to look up Chub character ${converted.characterId}:`, error);
+        }
+    }
+
+    return converted;
 }
 
 /**
@@ -790,7 +1312,7 @@ router.post('/:provider/link', async (request, response) => {
                 });
             }
 
-            const { token, username } = await config.login(identifier, password);
+            const { token, username, externalUserId = null } = await config.login(identifier, password);
             replaceSecretKey(secretManager, config.tokenKey, token, username || identifier);
 
             if (saveCredentials) {
@@ -807,6 +1329,7 @@ router.post('/:provider/link', async (request, response) => {
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                externalUserId,
                 authMode: 'credentials',
                 hasSavedCredentials: Boolean(saveCredentials),
                 lastVerifiedAt: new Date().toISOString(),
@@ -825,13 +1348,14 @@ router.post('/:provider/link', async (request, response) => {
                 });
             }
 
-            const { token, username } = await config.verify(rawToken);
+            const { token, username, externalUserId = null } = await config.verify(rawToken);
             replaceSecretKey(secretManager, config.tokenKey, token, username);
             clearSecretKey(secretManager, config.credentialsKey);
 
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                externalUserId,
                 authMode: 'token',
                 hasSavedCredentials: false,
                 lastVerifiedAt: new Date().toISOString(),
@@ -870,10 +1394,11 @@ router.post('/:provider/verify', async (request, response) => {
         }
 
         try {
-            const { username } = await config.verify(token);
+            const { username, externalUserId = null } = await config.verify(token);
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                ...(externalUserId !== null ? { externalUserId } : {}),
                 lastVerifiedAt: new Date().toISOString(),
                 status: 'connected',
                 lastError: null,
@@ -951,5 +1476,185 @@ router.post('/:provider/unlink', (request, response) => {
         return response.json({ unlinked: true, account });
     } catch (error) {
         return handleRouteError(response, error, 'Error unlinking external account');
+    }
+});
+
+/**
+ * Validates that a provider is linked and connected, executes `handler`, and handles TOKEN_EXPIRED updates.
+ * @param {import('express').Request} request Express request
+ * @param {import('express').Response} response Express response
+ * @param {string} context Log context on unexpected error
+ * @param {(ctx: { config: ReturnType<typeof getProviderConfig>, token: string, currentAccount: any }) => Promise<any>} handler Route handler
+ * @returns {Promise<any>}
+ */
+async function withConnectedProvider(request, response, context, handler) {
+    try {
+        const config = getProviderConfig(request.params.provider);
+        const secretManager = new SecretManager(request.user.directories);
+        const token = secretManager.readSecret(config.tokenKey);
+        const statusMap = readExternalAccountsStatus(request.user.directories);
+        const currentAccount = statusMap[config.id];
+
+        if (!token || !currentAccount?.linked) {
+            throw new ExternalAccountError(`No ${config.label} account is currently linked.`, {
+                statusCode: 400,
+                code: 'NOT_LINKED',
+            });
+        }
+
+        if (currentAccount.status !== 'connected') {
+            throw new ExternalAccountError(`${config.label} account must be verified and connected before using this feature.`, {
+                statusCode: 401,
+                code: 'TOKEN_EXPIRED',
+                expired: true,
+            });
+        }
+
+        try {
+            return await handler({ config, token, currentAccount });
+        } catch (error) {
+            if (error instanceof ExternalAccountError && error.expired) {
+                const account = updateProviderMetadata(request.user.directories, config.id, {
+                    linked: true,
+                    status: 'expired',
+                    lastError: error.message,
+                });
+                return response.status(401).json({
+                    error: error.message,
+                    code: error.code,
+                    expired: true,
+                    account,
+                });
+            }
+            throw error;
+        }
+    } catch (error) {
+        return handleRouteError(response, error, context);
+    }
+}
+
+router.get('/:provider/favorites', async (request, response) => {
+    return withConnectedProvider(request, response, 'Error fetching external account favorites', async ({ config, token, currentAccount }) => {
+        const page = Math.max(1, Number.parseInt(String(request.query.page || '1'), 10) || 1);
+        const limit = Math.min(50, Math.max(1, Number.parseInt(String(request.query.limit || '24'), 10) || 24));
+
+        if (config.id === EXTERNAL_PROVIDERS.CHUB) {
+            const result = await fetchChubFavorites(token, { page, limit });
+            return response.json({
+                provider: config.id,
+                ...result,
+            });
+        }
+
+        if (config.id === EXTERNAL_PROVIDERS.BOTBOORU) {
+            const result = await fetchBotBooruFavorites(token, currentAccount.externalUserId, { page, limit });
+            if (result.externalUserId !== null && result.externalUserId !== currentAccount.externalUserId) {
+                updateProviderMetadata(request.user.directories, config.id, {
+                    externalUserId: result.externalUserId,
+                });
+            }
+            return response.json({
+                provider: config.id,
+                items: result.items,
+                page: result.page,
+                limit: result.limit,
+                total: result.total,
+                hasMore: result.hasMore,
+            });
+        }
+
+        throw new ExternalAccountError(`Favorites are not supported for ${config.label}.`, {
+            statusCode: 400,
+            code: 'UNSUPPORTED_PROVIDER',
+        });
+    });
+});
+
+router.get('/:provider/chats', async (request, response) => {
+    return withConnectedProvider(request, response, 'Error fetching external account chats', async ({ config, token }) => {
+        if (config.id !== EXTERNAL_PROVIDERS.CHUB) {
+            throw new ExternalAccountError(`Chat import is not supported for ${config.label}.`, {
+                statusCode: 400,
+                code: 'UNSUPPORTED_PROVIDER',
+            });
+        }
+
+        const cursor = request.query.cursor ? String(request.query.cursor) : null;
+        const limit = Math.min(50, Math.max(1, Number.parseInt(String(request.query.limit || '20'), 10) || 20));
+        const result = await fetchChubChats(token, { cursor, limit });
+
+        return response.json({
+            provider: config.id,
+            ...result,
+        });
+    });
+});
+
+router.post('/:provider/chats/:chatId/export', async (request, response) => {
+    return withConnectedProvider(request, response, 'Error exporting external account chat', async ({ config, token }) => {
+        if (config.id !== EXTERNAL_PROVIDERS.CHUB) {
+            throw new ExternalAccountError(`Chat import is not supported for ${config.label}.`, {
+                statusCode: 400,
+                code: 'UNSUPPORTED_PROVIDER',
+            });
+        }
+
+        const chatId = String(request.params.chatId || '').trim();
+        if (!chatId) {
+            throw new ExternalAccountError('Chat ID is required.', {
+                statusCode: 400,
+                code: 'MISSING_CHAT_ID',
+            });
+        }
+
+        const userName = String(request.body?.userName || 'You').trim() || 'You';
+        const exported = await fetchChubChatExport(token, chatId, { userName });
+
+        return response.json({
+            provider: config.id,
+            ...exported,
+        });
+    });
+});
+
+router.get('/:provider/thumbnail', async (request, response) => {
+    try {
+        const config = getProviderConfig(request.params.provider);
+        const parsedUrl = validateThumbnailUrlForProvider(config.id, String(request.query.url || ''));
+        if (!parsedUrl) {
+            return response.status(400).json({
+                error: 'Invalid or disallowed thumbnail URL.',
+                code: 'INVALID_THUMBNAIL_URL',
+            });
+        }
+
+        const headers = {
+            'Accept': 'image/*,*/*;q=0.8',
+            'User-Agent': USER_AGENT,
+        };
+
+        const host = parsedUrl.hostname.toLowerCase();
+        if (config.id === EXTERNAL_PROVIDERS.CHUB && (host === 'chub.ai' || host.endsWith('.chub.ai'))) {
+            Object.assign(headers, getChubAuthHeaders(request.user.directories));
+        } else if (config.id === EXTERNAL_PROVIDERS.BOTBOORU && (host === 'botbooru.com' || host.endsWith('.botbooru.com'))) {
+            Object.assign(headers, getBotBooruAuthHeaders(request.user.directories));
+        }
+
+        const upstream = await fetchWithTimeout(parsedUrl.toString(), { method: 'GET', headers }, 10000);
+        if (!upstream.ok) {
+            return response.sendStatus(upstream.status === 404 ? 404 : 502);
+        }
+
+        const contentType = upstream.headers.get('content-type') || '';
+        if (!contentType.toLowerCase().startsWith('image/')) {
+            return response.sendStatus(415);
+        }
+
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        response.set('Content-Type', contentType);
+        response.set('Cache-Control', 'private, max-age=300');
+        return response.send(buffer);
+    } catch (error) {
+        return handleRouteError(response, error, 'Error proxying external account thumbnail');
     }
 });

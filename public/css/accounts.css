@@ -82,3 +82,127 @@
 .externalAccountFormError {
     font-size: 0.9em;
 }
+
+.externalAccountToolsSection {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.externalToolToggle.active {
+    border-color: var(--SmartThemeEmColor);
+    background-color: var(--white20a);
+}
+
+.externalToolToggle.active .externalToolChevron {
+    transform: rotate(180deg);
+}
+
+.externalToolChevron {
+    transition: transform 0.15s ease;
+    font-size: 0.85em;
+}
+
+.externalFavoritesDropdown {
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    border-radius: 8px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    text-align: left;
+}
+
+.externalFavoritesTitle {
+    font-weight: 600;
+}
+
+.externalFavoritesFilter {
+    max-width: 200px;
+    min-width: 120px;
+}
+
+.externalFavoritesStatus {
+    font-size: 0.9em;
+    padding: 6px 2px;
+}
+
+.externalFavoritesList {
+    max-height: 300px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.externalFavoriteItem {
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    border-radius: 6px;
+    padding: 6px 8px;
+    gap: 10px;
+}
+
+.externalFavoriteThumbWrap {
+    width: 44px;
+    height: 56px;
+    border-radius: 5px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background-color: var(--black50a);
+    border: 1px solid var(--SmartThemeBorderColor);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.externalFavoriteThumb {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.externalFavoriteThumbFallback {
+    font-size: 1.1em;
+    opacity: 0.6;
+}
+
+.externalFavoriteInfo {
+    min-width: 0;
+}
+
+.externalFavoriteName {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.externalFavoriteMeta {
+    font-size: 0.82em;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.externalFavoriteBadge {
+    font-size: 0.85em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    opacity: 0.9;
+}
+
+.externalFavoriteImportBtn.is-imported {
+    border-color: var(--active);
+    color: var(--active);
+}
+
+.externalFavoriteBadge.is-local {
+    border-color: var(--active);
+    color: var(--active);
+}
+
+.externalFavoriteBadge.is-unavailable {
+    border-color: var(--warning);
+    color: var(--warning);
+}

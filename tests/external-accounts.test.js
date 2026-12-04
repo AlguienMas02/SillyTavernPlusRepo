@@ -1,0 +1,349 @@
+import { beforeAll, afterAll, describe, test, expect } from '@jest/globals';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import express from 'express';
+
+let externalAccounts;
+let contentManager;
+let secretsModule;
+let chatsModule;
+let tempDir;
+let userDirectories;
+
+beforeAll(async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-ext-accounts-'));
+    const configPath = path.join(tempDir, 'config.yaml');
+    fs.writeFileSync(configPath, '{}\n', 'utf-8');
+
+    const util = await import('../src/util.js');
+    util.setConfigFilePath(configPath);
+
+    externalAccounts = await import('../src/endpoints/external-accounts.js');
+    contentManager = await import('../src/endpoints/content-manager.js');
+    secretsModule = await import('../src/endpoints/secrets.js');
+    chatsModule = await import('../src/endpoints/chats.js');
+
+    userDirectories = {
+        root: tempDir,
+        worlds: path.join(tempDir, 'worlds'),
+        characters: path.join(tempDir, 'characters'),
+        chats: path.join(tempDir, 'chats'),
+    };
+    fs.mkdirSync(userDirectories.worlds, { recursive: true });
+    fs.mkdirSync(userDirectories.characters, { recursive: true });
+    fs.mkdirSync(userDirectories.chats, { recursive: true });
+});
+
+afterAll(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('normalizeChubFavoriteNode', () => {
+    test('normalizes character favorite node with avatar and lorebook indicator', () => {
+        const result = externalAccounts.normalizeChubFavoriteNode({
+            id: 42,
+            name: 'Aria',
+            fullPath: 'creator1/aria-v2',
+            projectSpace: 'characters',
+            avatar_url: 'https://avatars.charhub.io/avatars/creator1/aria-v2/avatar.webp',
+            max_res_url: 'https://avatars.charhub.io/avatars/creator1/aria-v2/chara_card_v2.png',
+            related_lorebooks: [999],
+            topics: ['fantasy', 'rpg'],
+        });
+
+        expect(result).toEqual({
+            id: '42',
+            provider: 'chub',
+            name: 'Aria',
+            creator: 'creator1',
+            importTarget: 'creator1/aria-v2',
+            imageUrl: 'https://avatars.charhub.io/avatars/creator1/aria-v2/avatar.webp',
+            siteUrl: 'https://chub.ai/characters/creator1/aria-v2',
+            hasLorebook: true,
+            tags: ['fantasy', 'rpg'],
+        });
+    });
+
+    test('filters out non-character nodes and invalid entries', () => {
+        expect(externalAccounts.normalizeChubFavoriteNode(null)).toBeNull();
+        expect(externalAccounts.normalizeChubFavoriteNode({ id: 1 })).toBeNull();
+        expect(externalAccounts.normalizeChubFavoriteNode({
+            id: 10,
+            name: 'World Lore',
+            fullPath: 'lorebooks/author/world-lore',
+            projectSpace: 'lorebooks',
+        })).toBeNull();
+    });
+});
+
+describe('normalizeBotBooruFavoritePost', () => {
+    test('normalizes character post preferring meta_name and building preview thumbnail URL', () => {
+        const result = externalAccounts.normalizeBotBooruFavoritePost({
+            id: 36668,
+            character_name: 'Selene',
+            meta_name: 'Selene (Alt)',
+            uploader_name: 'author_x',
+            filename: 'selene card.png',
+            has_lorebook: true,
+            tags: [{ name: 'scifi' }, 'oc'],
+        });
+
+        expect(result).toEqual({
+            id: '36668',
+            provider: 'botbooru',
+            name: 'Selene (Alt)',
+            creator: 'author_x',
+            importTarget: 'https://botbooru.com/character/36668',
+            imageUrl: 'https://botbooru.com/images/preview/640/selene%20card.png',
+            siteUrl: 'https://botbooru.com/character/36668',
+            hasLorebook: true,
+            tags: ['scifi', 'oc'],
+        });
+    });
+
+    test('excludes standalone lorebook favorites and invalid posts', () => {
+        expect(externalAccounts.normalizeBotBooruFavoritePost(null)).toBeNull();
+        expect(externalAccounts.normalizeBotBooruFavoritePost({ id: 12, kind: 'lorebook', name: 'Magic' })).toBeNull();
+    });
+});
+
+describe('validateThumbnailUrlForProvider', () => {
+    test('allows only HTTPS URLs on each provider allowlisted domains', () => {
+        expect(
+            externalAccounts.validateThumbnailUrlForProvider('chub', 'https://avatars.charhub.io/avatars/a/b/avatar.webp')?.hostname,
+        ).toBe('avatars.charhub.io');
+        expect(
+            externalAccounts.validateThumbnailUrlForProvider('botbooru', 'https://botbooru.com/images/preview/640/x.png')?.hostname,
+        ).toBe('botbooru.com');
+
+        expect(externalAccounts.validateThumbnailUrlForProvider('chub', 'http://avatars.charhub.io/a.png')).toBeNull();
+        expect(externalAccounts.validateThumbnailUrlForProvider('chub', 'https://127.0.0.1/secret.png')).toBeNull();
+        expect(externalAccounts.validateThumbnailUrlForProvider('botbooru', 'https://avatars.charhub.io/a.png')).toBeNull();
+    });
+});
+
+describe('parseBotBooruUrl', () => {
+    test('extracts numeric character post ID from BotBooru URLs', () => {
+        expect(contentManager.parseBotBooruUrl('https://botbooru.com/character/12345')).toBe('12345');
+        expect(contentManager.parseBotBooruUrl('https://www.botbooru.com/character/12345-selene')).toBe('12345');
+        expect(contentManager.parseBotBooruUrl('https://botbooru.com/download/png/987?v=1')).toBe('987');
+        expect(contentManager.parseBotBooruUrl('https://botbooru.com/lorebook/12')).toBeNull();
+        expect(contentManager.parseBotBooruUrl('https://example.com/character/12345')).toBeNull();
+    });
+});
+
+describe('auth headers and router guards', () => {
+    test('returns stored auth headers for Chub and BotBooru when secrets exist', () => {
+        expect(externalAccounts.getChubAuthHeaders(userDirectories)).toEqual({});
+        expect(externalAccounts.getBotBooruAuthHeaders(userDirectories)).toEqual({});
+
+        const manager = new secretsModule.SecretManager(userDirectories);
+        manager.writeSecret(secretsModule.SECRET_KEYS.CHUB_TOKEN, 'chub-tok', 'user1');
+        manager.writeSecret(secretsModule.SECRET_KEYS.BOTBOORU_TOKEN, 'bb-jwt', 'user2');
+
+        expect(externalAccounts.getChubAuthHeaders(userDirectories)).toEqual({
+            'samwise': 'chub-tok',
+            'CH-API-KEY': 'chub-tok',
+        });
+        expect(externalAccounts.getBotBooruAuthHeaders(userDirectories)).toEqual({
+            'Authorization': 'Bearer bb-jwt',
+        });
+    });
+
+    test('favorites route rejects unlinked or expired accounts and thumbnail route rejects disallowed URLs', async () => {
+        const isolatedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-ext-router-'));
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+            req.user = { directories: { root: isolatedDir } };
+            next();
+        });
+        app.use('/api/accounts/external', externalAccounts.router);
+
+        const server = await new Promise((resolve) => {
+            const s = app.listen(0, '127.0.0.1', () => resolve(s));
+        });
+
+        try {
+            const port = server.address().port;
+            const unlinkedRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/chub/favorites`);
+            expect(unlinkedRes.status).toBe(400);
+            const unlinkedBody = await unlinkedRes.json();
+            expect(unlinkedBody.code).toBe('NOT_LINKED');
+
+            // Create token + expired metadata state
+            const manager = new secretsModule.SecretManager({ root: isolatedDir });
+            manager.writeSecret(secretsModule.SECRET_KEYS.CHUB_TOKEN, 'expired-tok', 'user1');
+            fs.writeFileSync(
+                path.join(isolatedDir, externalAccounts.EXTERNAL_ACCOUNTS_FILE),
+                JSON.stringify({ chub: { linked: true, status: 'expired', username: 'user1' } }),
+                'utf-8',
+            );
+
+            const expiredRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/chub/favorites`);
+            expect(expiredRes.status).toBe(401);
+            const expiredBody = await expiredRes.json();
+            expect(expiredBody.code).toBe('TOKEN_EXPIRED');
+
+            const badThumbRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/botbooru/thumbnail?url=${encodeURIComponent('https://evil.example/a.png')}`);
+            expect(badThumbRes.status).toBe(400);
+
+            // BotBooru connected: chats route should return 400 UNSUPPORTED_PROVIDER
+            manager.writeSecret(secretsModule.SECRET_KEYS.BOTBOORU_TOKEN, 'bb-tok', 'bbuser');
+            fs.writeFileSync(
+                path.join(isolatedDir, externalAccounts.EXTERNAL_ACCOUNTS_FILE),
+                JSON.stringify({
+                    chub: { linked: true, status: 'expired', username: 'user1' },
+                    botbooru: { linked: true, status: 'connected', username: 'bbuser' },
+                }),
+                'utf-8',
+            );
+
+            const bbChatsRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/botbooru/chats`);
+            expect(bbChatsRes.status).toBe(400);
+            const bbChatsBody = await bbChatsRes.json();
+            expect(bbChatsBody.code).toBe('UNSUPPORTED_PROVIDER');
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+            fs.rmSync(isolatedDir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('Chub chat normalization and JSONL conversion', () => {
+    test('normalizes Chub chat list items including active and deleted character flags', () => {
+        const active = externalAccounts.normalizeChubChatItem({
+            id: 501,
+            name: 'Tavern Night',
+            character_id: 77,
+            chat_count: 14,
+            updated_at: '2026-12-01T10:00:00Z',
+            characters: {
+                '77': {
+                    id: 77,
+                    name: 'Lyra',
+                    full_path: 'author/lyra',
+                    avatar_url: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp',
+                },
+            },
+        });
+
+        expect(active).toEqual({
+            id: '501',
+            provider: 'chub',
+            title: 'Tavern Night',
+            characterId: '77',
+            characterFullPath: 'author/lyra',
+            characterName: 'Lyra',
+            imageUrl: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp',
+            messageCount: 14,
+            updatedAt: '2026-12-01T10:00:00Z',
+            summary: '',
+            characterDeleted: false,
+        });
+
+        const deleted = externalAccounts.normalizeChubChatItem({
+            id: 502,
+            character_id: 88,
+            removed_characters: {
+                '88': { id: 88, name: 'Ghost' },
+            },
+        });
+
+        expect(deleted.characterDeleted).toBe(true);
+        expect(deleted.characterName).toBe('Ghost');
+        expect(deleted.title).toBe('Ghost');
+    });
+
+    test('converts Chub v2 chat payload to SillyTavern JSONL preserving swipes and metadata', () => {
+        const converted = externalAccounts.buildSillyTavernJsonlFromChubChat({
+            chat: {
+                id: 900,
+                name: 'Adventure',
+                character_id: 77,
+                created_at: '2026-12-01T00:00:00Z',
+                characters: {
+                    '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+                },
+            },
+            chatMessages: {
+                '1': { id: 1, parent_id: null, is_bot: true, is_main: true, speaker_id: 77, message: 'Hello!', created_at: '2026-12-01T00:01:00Z' },
+                '2': { id: 2, parent_id: 1, is_bot: false, is_main: true, speaker_id: -1, message: 'Hi Lyra', created_at: '2026-12-01T00:02:00Z' },
+                '3': { id: 3, parent_id: 2, is_bot: true, is_main: false, speaker_id: 77, message: 'Draft reply', created_at: '2026-12-01T00:03:00Z' },
+                '4': { id: 4, parent_id: 2, is_bot: true, is_main: true, speaker_id: 77, message: 'Final reply', created_at: '2026-12-01T00:04:00Z' },
+            },
+        }, { userName: 'Traveler' });
+
+        expect(converted.characterId).toBe('77');
+        expect(converted.characterFullPath).toBe('author/lyra');
+        expect(converted.messageCount).toBe(3);
+
+        const lines = converted.jsonl.split('\n').map(line => JSON.parse(line));
+        expect(lines).toHaveLength(4);
+        expect(lines[0]).toEqual({
+            user_name: 'Traveler',
+            character_name: 'Lyra',
+            create_date: '2026-12-01T00:00:00Z',
+            chat_metadata: {
+                chub_chat_id: '900',
+                chub_character_id: '77',
+                chub_full_path: 'author/lyra',
+            },
+        });
+        expect(lines[2].is_user).toBe(true);
+        expect(lines[2].name).toBe('Traveler');
+        expect(lines[3].mes).toBe('Final reply');
+        expect(lines[3].swipes).toEqual(['Draft reply', 'Final reply']);
+        expect(lines[3].swipe_id).toBe(1);
+    });
+
+    test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
+        const uploadsDir = path.join(tempDir, 'uploads');
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        const uploadFile = path.join(uploadsDir, 'temp-chat.jsonl');
+        fs.writeFileSync(uploadFile, [
+            JSON.stringify({ user_name: 'Traveler', character_name: 'NewChar', chat_metadata: { chub_chat_id: '123' } }),
+            JSON.stringify({ name: 'NewChar', is_user: false, mes: 'Hello there' }),
+        ].join('\n'), 'utf-8');
+
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+            req.user = {
+                profile: { handle: 'test' },
+                directories: userDirectories,
+            };
+            req.file = {
+                destination: uploadsDir,
+                filename: 'temp-chat.jsonl',
+            };
+            req.body = {
+                file_type: 'jsonl',
+                avatar_url: 'NewChar.png',
+                character_name: 'NewChar',
+                user_name: 'Traveler',
+            };
+            next();
+        });
+        app.use('/api/chats', chatsModule.router);
+
+        const server = await new Promise((resolve) => {
+            const s = app.listen(0, '127.0.0.1', () => resolve(s));
+        });
+
+        try {
+            const port = server.address().port;
+            const res = await fetch(`http://127.0.0.1:${port}/api/chats/import`, { method: 'POST' });
+            expect(res.status).toBe(200);
+            const body = await res.json();
+            expect(body.res).toBe(true);
+            expect(body.fileNames).toHaveLength(1);
+
+            const targetDir = path.join(userDirectories.chats, 'NewChar');
+            expect(fs.existsSync(path.join(targetDir, body.fileNames[0]))).toBe(true);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
+    });
+});
