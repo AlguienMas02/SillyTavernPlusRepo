@@ -154,6 +154,42 @@
             </div>
         </div>
     </div>
+    <div class="externalAccountToolsSection" style="display: none;">
+        <h3 data-i18n="Connected Account Actions">
+            Connected Account Actions
+        </h3>
+        <div class="externalToolButtons flex-container flexWrap flexGap5">
+            <div class="menu_button menu_button_icon externalToolToggle" data-favorites-provider="chub" style="display: none;">
+                <i class="fa-fw fa-solid fa-star"></i>
+                <span data-i18n="Chub.ai Favorites">Chub.ai Favorites</span>
+                <small class="externalToolAccountUser opacity75"></small>
+                <i class="fa-fw fa-solid fa-chevron-down externalToolChevron"></i>
+            </div>
+            <div class="menu_button menu_button_icon externalToolToggle" data-favorites-provider="botbooru" style="display: none;">
+                <i class="fa-fw fa-solid fa-star"></i>
+                <span data-i18n="BotBooru Favorites">BotBooru Favorites</span>
+                <small class="externalToolAccountUser opacity75"></small>
+                <i class="fa-fw fa-solid fa-chevron-down externalToolChevron"></i>
+            </div>
+        </div>
+        <div class="externalFavoritesDropdown" style="display: none;">
+            <div class="externalFavoritesHeader flex-container alignItemsCenter flexWrap flexGap5">
+                <span class="externalFavoritesTitle flex1"></span>
+                <input type="search" class="text_pole textarea_compact externalFavoritesFilter" data-i18n="[placeholder]Filter favorites..." placeholder="Filter favorites...">
+                <div class="menu_button menu_button_icon" data-action="reload-favorites" data-i18n="[title]Reload favorites" title="Reload favorites">
+                    <i class="fa-fw fa-solid fa-arrows-rotate"></i>
+                </div>
+            </div>
+            <div class="externalFavoritesStatus opacity75" style="display: none;"></div>
+            <div class="externalFavoritesList flex-container flexFlowColumn flexGap5"></div>
+            <div class="externalFavoritesFooter flex-container alignItemsCenter justifyCenter flexGap10" style="display: none;">
+                <div class="menu_button menu_button_icon externalFavoritesLoadMore">
+                    <i class="fa-fw fa-solid fa-angles-down"></i>
+                    <span data-i18n="Load more">Load more</span>
+                </div>
+            </div>
+        </div>
+    </div>
     <div>
         <h3 data-i18n="Danger Zone">
             Danger Zone

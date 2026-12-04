@@ -1,9 +1,9 @@
-import { getRequestHeaders } from '../script.js';
+import { characters, getRequestHeaders } from '../script.js';
 import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { readSecretState } from './secrets.js';
 import { renderTemplateAsync } from './templates.js';
-import { copyText } from './utils.js';
+import { copyText, importFromExternalUrl } from './utils.js';
 
 const EXTERNAL_ACCOUNTS_API = '/api/accounts/external';
 
@@ -127,6 +127,38 @@ export async function unlinkExternalAccount(provider) {
     return await requestExternalAccountsApi(`/${encodeURIComponent(provider)}/unlink`, {
         method: 'POST',
     });
+}
+
+/**
+ * Fetches favorite character cards for a connected external account provider.
+ * @param {string} provider Provider identifier
+ * @param {object} [options] Pagination options
+ * @param {number} [options.page=1] Page number (1-indexed)
+ * @param {number} [options.limit=24] Page size
+ * @returns {Promise<{ provider: string, items: object[], page: number, limit: number, total: number | null, hasMore: boolean }>} Favorites payload
+ */
+export async function getExternalAccountFavorites(provider, { page = 1, limit = 24 } = {}) {
+    const params = new URLSearchParams({
+        page: String(page),
+        limit: String(limit),
+    });
+    return await requestExternalAccountsApi(`/${encodeURIComponent(provider)}/favorites?${params.toString()}`, {
+        method: 'GET',
+    });
+}
+
+/**
+ * Builds the server proxy URL for an external card thumbnail image.
+ * @param {string} provider Provider identifier
+ * @param {string} imageUrl Upstream image URL
+ * @returns {string} Proxy URL or empty string if no image URL
+ */
+export function getExternalThumbnailProxyUrl(provider, imageUrl) {
+    if (!imageUrl) {
+        return '';
+    }
+    const params = new URLSearchParams({ url: imageUrl });
+    return `${EXTERNAL_ACCOUNTS_API}/${encodeURIComponent(provider)}/thumbnail?${params.toString()}`;
 }
 
 /**
@@ -365,12 +397,272 @@ async function openLinkAccountModal(provider, currentState, { initialMode, banne
  */
 export async function initExternalAccountsSection(profileTemplate) {
     const section = profileTemplate.find('.externalAccountsSection');
+    const toolsSection = profileTemplate.find('.externalAccountToolsSection');
     if (section.length === 0) {
         return;
     }
 
     /** @type {Record<string, any>} */
     let statusMap = {};
+    /** @type {string | null} */
+    let activeFavoritesProvider = null;
+    /** @type {Record<string, { items: any[], page: number, hasMore: boolean, total: number | null, loading: boolean, loaded: boolean, error: string, importedTargets: Set<string>, importingTargets: Set<string> }>} */
+    const favoritesStateByProvider = {};
+
+    const isProviderConnected = (provider) => {
+        const state = statusMap[provider];
+        return Boolean(state?.linked && state?.status === 'connected');
+    };
+
+    const getProviderFavState = (provider) => {
+        if (!favoritesStateByProvider[provider]) {
+            favoritesStateByProvider[provider] = {
+                items: [],
+                page: 0,
+                hasMore: false,
+                total: null,
+                loading: false,
+                loaded: false,
+                error: '',
+                importedTargets: new Set(),
+                importingTargets: new Set(),
+            };
+        }
+        return favoritesStateByProvider[provider];
+    };
+
+    const buildFavoriteItemElement = (provider, item, favState) => {
+        const row = $('<div class="externalFavoriteItem flex-container alignItemsCenter"></div>');
+        const thumbWrap = $('<div class="externalFavoriteThumbWrap"></div>');
+
+        if (item.imageUrl) {
+            const img = $('<img class="externalFavoriteThumb" loading="lazy" alt="">');
+            img.attr('src', getExternalThumbnailProxyUrl(provider, item.imageUrl));
+            img.attr('alt', item.name || '');
+            img.on('error', () => {
+                thumbWrap.empty().append($('<i class="fa-fw fa-solid fa-user externalFavoriteThumbFallback"></i>'));
+            });
+            thumbWrap.append(img);
+        } else {
+            thumbWrap.append($('<i class="fa-fw fa-solid fa-user externalFavoriteThumbFallback"></i>'));
+        }
+
+        const info = $('<div class="externalFavoriteInfo flex1 flex-container flexFlowColumn flexNoGap"></div>');
+        const nameEl = $('<span class="externalFavoriteName"></span>').text(item.name || t`Unnamed Character`);
+        nameEl.attr('title', item.name || '');
+
+        const metaEl = $('<div class="externalFavoriteMeta flex-container alignItemsCenter opacity75"></div>');
+        if (item.creator) {
+            metaEl.append($('<span></span>').text(`@${item.creator}`));
+        }
+        if (item.hasLorebook) {
+            metaEl.append(
+                $('<span class="externalFavoriteBadge"></span>')
+                    .append($('<i class="fa-fw fa-solid fa-book"></i>'))
+                    .append($('<span></span>').text(` ${t`Lorebook`}`)),
+            );
+        }
+
+        info.append(nameEl, metaEl);
+
+        const isImporting = favState.importingTargets.has(item.importTarget);
+        const isImported = favState.importedTargets.has(item.importTarget);
+
+        const importBtn = $('<div class="menu_button menu_button_icon externalFavoriteImportBtn"></div>')
+            .toggleClass('disabled', isImporting)
+            .toggleClass('is-imported', isImported && !isImporting);
+
+        const iconClass = isImporting
+            ? 'fa-fw fa-solid fa-spinner fa-spin'
+            : (isImported ? 'fa-fw fa-solid fa-check' : 'fa-fw fa-solid fa-download');
+        const labelText = isImporting
+            ? t`Importing…`
+            : (isImported ? t`Imported` : t`Import`);
+
+        importBtn.append($(`<i class="${iconClass}"></i>`));
+        importBtn.append($('<span></span>').text(labelText));
+        importBtn.on('click', async () => {
+            if (favState.importingTargets.has(item.importTarget) || !item.importTarget) {
+                return;
+            }
+
+            favState.importingTargets.add(item.importTarget);
+            renderFavoritesDropdown();
+
+            try {
+                const result = await importFromExternalUrl(item.importTarget, { autoImportLorebook: true });
+                if (result?.ok) {
+                    favState.importedTargets.add(item.importTarget);
+                    const importedAvatar = result.avatarFileNames?.[0];
+                    const importedChar = importedAvatar ? characters.find(c => c.avatar === importedAvatar) : null;
+                    const linkedWorld = importedChar?.data?.extensions?.world;
+                    if (linkedWorld) {
+                        toastr.success(t`Imported "${item.name}" with lorebook "${linkedWorld}".`, t`Card Imported`);
+                    }
+                }
+            } catch (error) {
+                console.error('Failed to import favorite card:', error);
+                toastr.error(error?.message || t`Failed to import "${item.name}".`);
+            } finally {
+                favState.importingTargets.delete(item.importTarget);
+                renderFavoritesDropdown();
+            }
+        });
+
+        row.append(thumbWrap, info, importBtn);
+        return row;
+    };
+
+    const renderFavoritesDropdown = () => {
+        if (toolsSection.length === 0) {
+            return;
+        }
+
+        const dropdown = toolsSection.find('.externalFavoritesDropdown');
+        const listEl = dropdown.find('.externalFavoritesList');
+        const statusEl = dropdown.find('.externalFavoritesStatus');
+        const footerEl = dropdown.find('.externalFavoritesFooter');
+        const titleEl = dropdown.find('.externalFavoritesTitle');
+        const filterInput = dropdown.find('.externalFavoritesFilter');
+
+        toolsSection.find('.externalToolToggle').each(function () {
+            const btnProvider = String($(this).data('favorites-provider'));
+            $(this).toggleClass('active', btnProvider === activeFavoritesProvider);
+        });
+
+        if (!activeFavoritesProvider || !isProviderConnected(activeFavoritesProvider)) {
+            activeFavoritesProvider = null;
+            dropdown.hide();
+            listEl.empty();
+            return;
+        }
+
+        const meta = PROVIDER_META[activeFavoritesProvider];
+        const accountState = statusMap[activeFavoritesProvider];
+        const favState = getProviderFavState(activeFavoritesProvider);
+        const query = String(filterInput.val() || '').trim().toLowerCase();
+
+        titleEl.text(
+            accountState?.username
+                ? t`${meta.name} Favorites (@${accountState.username})`
+                : t`${meta.name} Favorites`,
+        );
+
+        dropdown.show();
+        listEl.empty();
+
+        if (favState.loading && favState.items.length === 0) {
+            statusEl.text(t`Loading favorites from ${meta.name}…`).show();
+            footerEl.hide();
+            return;
+        }
+
+        if (favState.error && favState.items.length === 0) {
+            statusEl.text(favState.error).show();
+            footerEl.hide();
+            return;
+        }
+
+        const filteredItems = query
+            ? favState.items.filter(item =>
+                String(item.name || '').toLowerCase().includes(query)
+                || String(item.creator || '').toLowerCase().includes(query),
+            )
+            : favState.items;
+
+        if (filteredItems.length === 0) {
+            statusEl.text(
+                query
+                    ? t`No favorite cards match "${query}".`
+                    : t`No favorite character cards found in your ${meta.name} account.`,
+            ).show();
+        } else {
+            statusEl.hide();
+            for (const item of filteredItems) {
+                listEl.append(buildFavoriteItemElement(activeFavoritesProvider, item, favState));
+            }
+        }
+
+        const loadMoreBtn = footerEl.find('.externalFavoritesLoadMore');
+        loadMoreBtn.toggleClass('disabled', favState.loading);
+        footerEl.toggle(favState.hasMore);
+    };
+
+    const loadFavoritesPage = async (provider, { reset = false } = {}) => {
+        if (!isProviderConnected(provider)) {
+            return;
+        }
+
+        const favState = getProviderFavState(provider);
+        if (favState.loading) {
+            return;
+        }
+
+        const nextPage = reset ? 1 : (favState.page + 1);
+        favState.loading = true;
+        favState.error = '';
+        renderFavoritesDropdown();
+
+        try {
+            const response = await getExternalAccountFavorites(provider, { page: nextPage, limit: 24 });
+            const incoming = Array.isArray(response.items) ? response.items : [];
+            if (reset) {
+                favState.items = incoming;
+            } else {
+                const seen = new Set(favState.items.map(item => item.importTarget || item.id));
+                for (const item of incoming) {
+                    const key = item.importTarget || item.id;
+                    if (!seen.has(key)) {
+                        seen.add(key);
+                        favState.items.push(item);
+                    }
+                }
+            }
+            favState.page = response.page || nextPage;
+            favState.hasMore = Boolean(response.hasMore);
+            favState.total = response.total ?? null;
+            favState.loaded = true;
+        } catch (error) {
+            if (error?.data?.expired && error?.data?.account) {
+                statusMap[provider] = error.data.account;
+                const card = section.find(`.externalAccountCard[data-provider="${provider}"]`);
+                renderAccountCard(card, error.data.account);
+                activeFavoritesProvider = null;
+                delete favoritesStateByProvider[provider];
+                renderToolsSection();
+                toastr.warning(error.message || t`Session expired. Please reconnect your account.`);
+                return;
+            }
+            favState.error = error?.message || t`Failed to load favorites.`;
+            toastr.error(favState.error);
+        } finally {
+            favState.loading = false;
+            renderFavoritesDropdown();
+        }
+    };
+
+    const renderToolsSection = () => {
+        if (toolsSection.length === 0) {
+            return;
+        }
+
+        let anyConnected = false;
+        for (const provider of Object.keys(PROVIDER_META)) {
+            const connected = isProviderConnected(provider);
+            const btn = toolsSection.find(`.externalToolToggle[data-favorites-provider="${provider}"]`);
+            const username = statusMap[provider]?.username;
+            btn.find('.externalToolAccountUser').text(username ? `(@${username})` : '');
+            btn.toggle(connected);
+            if (connected) {
+                anyConnected = true;
+            } else if (activeFavoritesProvider === provider) {
+                activeFavoritesProvider = null;
+            }
+        }
+
+        toolsSection.toggle(anyConnected);
+        renderFavoritesDropdown();
+    };
 
     const refreshAllCards = async () => {
         try {
@@ -379,11 +671,54 @@ export async function initExternalAccountsSection(profileTemplate) {
                 const card = section.find(`.externalAccountCard[data-provider="${provider}"]`);
                 renderAccountCard(card, statusMap[provider]);
             }
+            renderToolsSection();
         } catch (error) {
             console.error('Failed to load external account status:', error);
             toastr.error(t`Failed to load external account status.`);
         }
     };
+
+    if (toolsSection.length > 0) {
+        toolsSection.on('click', '.externalToolToggle', async function () {
+            const provider = String($(this).data('favorites-provider'));
+            if (!isProviderConnected(provider)) {
+                return;
+            }
+
+            if (activeFavoritesProvider === provider) {
+                activeFavoritesProvider = null;
+                renderFavoritesDropdown();
+                return;
+            }
+
+            activeFavoritesProvider = provider;
+            toolsSection.find('.externalFavoritesFilter').val('');
+            const favState = getProviderFavState(provider);
+            if (!favState.loaded) {
+                await loadFavoritesPage(provider, { reset: true });
+            } else {
+                renderFavoritesDropdown();
+            }
+        });
+
+        toolsSection.on('input', '.externalFavoritesFilter', () => {
+            renderFavoritesDropdown();
+        });
+
+        toolsSection.on('click', '[data-action="reload-favorites"]', async () => {
+            if (!activeFavoritesProvider) {
+                return;
+            }
+            await loadFavoritesPage(activeFavoritesProvider, { reset: true });
+        });
+
+        toolsSection.on('click', '.externalFavoritesLoadMore', async function () {
+            if ($(this).hasClass('disabled') || !activeFavoritesProvider) {
+                return;
+            }
+            await loadFavoritesPage(activeFavoritesProvider, { reset: false });
+        });
+    }
 
     const setCardBusy = (card, busy) => {
         card.find('[data-action]').toggleClass('disabled', busy);
@@ -409,7 +744,9 @@ export async function initExternalAccountsSection(profileTemplate) {
             const updated = await openLinkAccountModal(provider, currentState);
             if (updated) {
                 statusMap[provider] = updated;
+                delete favoritesStateByProvider[provider];
                 renderAccountCard(card, updated);
+                renderToolsSection();
             }
             return;
         }
@@ -420,6 +757,7 @@ export async function initExternalAccountsSection(profileTemplate) {
                 const result = await verifyExternalAccount(provider);
                 statusMap[provider] = result.account;
                 renderAccountCard(card, result.account);
+                renderToolsSection();
 
                 if (result.valid) {
                     toastr.success(t`${meta.name} session is active (@${result.account?.username || 'user'}).`);
@@ -440,7 +778,9 @@ export async function initExternalAccountsSection(profileTemplate) {
                 try {
                     const result = await refreshExternalAccount(provider);
                     statusMap[provider] = result.account;
+                    delete favoritesStateByProvider[provider];
                     renderAccountCard(card, result.account);
+                    renderToolsSection();
                     await readSecretState();
                     toastr.success(t`${meta.name} token renewed successfully.`);
                 } catch (error) {
@@ -464,7 +804,9 @@ export async function initExternalAccountsSection(profileTemplate) {
             });
             if (updated) {
                 statusMap[provider] = updated;
+                delete favoritesStateByProvider[provider];
                 renderAccountCard(card, updated);
+                renderToolsSection();
             }
             return;
         }
@@ -482,7 +824,9 @@ export async function initExternalAccountsSection(profileTemplate) {
             try {
                 const result = await unlinkExternalAccount(provider);
                 statusMap[provider] = result.account;
+                delete favoritesStateByProvider[provider];
                 renderAccountCard(card, result.account);
+                renderToolsSection();
                 await readSecretState();
                 toastr.info(t`${meta.name} account unlinked.`);
             } catch (error) {

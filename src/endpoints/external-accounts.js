@@ -388,7 +388,11 @@ async function loginBotBooru(identifier, password) {
 
     try {
         const verified = await verifyBotBooru(accessToken);
-        return { token: verified.token, username: verified.username || identifier };
+        return {
+            token: verified.token,
+            username: verified.username || identifier,
+            externalUserId: verified.externalUserId ?? null,
+        };
     } catch (error) {
         if (error instanceof ExternalAccountError && error.expired) {
             throw error;
@@ -396,6 +400,7 @@ async function loginBotBooru(identifier, password) {
         return {
             token: accessToken,
             username: String(json?.username || identifier).trim(),
+            externalUserId: json?.id ?? json?.user_id ?? null,
         };
     }
 }
@@ -403,7 +408,7 @@ async function loginBotBooru(identifier, password) {
 /**
  * Verifies a BotBooru Bearer JWT token.
  * @param {string} rawToken Token to verify
- * @returns {Promise<{ token: string, username: string }>} Normalized token and username
+ * @returns {Promise<{ token: string, username: string, externalUserId: string | number | null }>} Normalized token, username, and external user id
  */
 async function verifyBotBooru(rawToken) {
     const token = normalizeToken(rawToken, ['Bearer ', 'access_token=', 'token=']);
@@ -428,8 +433,9 @@ async function verifyBotBooru(rawToken) {
         throwForUpstreamStatus(response, json, text, 'BotBooru', { isVerify: true });
     }
 
+    const externalUserId = json?.id ?? json?.user_id ?? null;
     const username = String(json?.username || json?.name || json?.handle || json?.email || '').trim();
-    const hasIdentity = Boolean(username || json?.id || json?.user_id);
+    const hasIdentity = Boolean(username || externalUserId !== null);
 
     if (!json || !hasIdentity) {
         throw new ExternalAccountError('BotBooru session token is invalid or has expired.', {
@@ -439,7 +445,7 @@ async function verifyBotBooru(rawToken) {
         });
     }
 
-    return { token, username: username || 'BotBooru User' };
+    return { token, username: username || 'BotBooru User', externalUserId };
 }
 
 const PROVIDER_CONFIG = {
@@ -487,6 +493,7 @@ function createDefaultAccountState(provider) {
         provider,
         linked: false,
         username: '',
+        externalUserId: null,
         authMode: null,
         hasSavedCredentials: false,
         lastVerifiedAt: null,
@@ -587,6 +594,7 @@ export function readExternalAccountsStatus(directories) {
             ...base,
             linked: true,
             username: typeof stored.username === 'string' ? stored.username : '',
+            externalUserId: stored.externalUserId ?? null,
             authMode: stored.authMode === 'credentials' || stored.authMode === 'token' ? stored.authMode : 'token',
             hasSavedCredentials,
             lastVerifiedAt: typeof stored.lastVerifiedAt === 'string' ? stored.lastVerifiedAt : null,
@@ -672,7 +680,7 @@ export async function refreshProviderSession(directories, provider, credentialsO
     }
 
     try {
-        const { token, username } = await config.login(identifier, password);
+        const { token, username, externalUserId = null } = await config.login(identifier, password);
         replaceSecretKey(secretManager, config.tokenKey, token, username || identifier);
 
         const shouldSaveCredentials = Boolean(credentialsOverride?.saveCredentials);
@@ -688,6 +696,7 @@ export async function refreshProviderSession(directories, provider, credentialsO
         return updateProviderMetadata(directories, config.id, {
             linked: true,
             username,
+            externalUserId,
             authMode: 'credentials',
             hasSavedCredentials: Boolean(secretManager.readSecret(config.credentialsKey)),
             lastVerifiedAt: new Date().toISOString(),
@@ -731,6 +740,252 @@ export function getChubAuthHeaders(directories) {
         console.warn('Failed to read Chub auth headers:', error);
         return {};
     }
+}
+
+/**
+ * Returns BotBooru authentication headers for the user's saved token, if linked.
+ * @param {import('../users.js').UserDirectoryList} [directories] User directories
+ * @returns {Record<string, string>} Auth headers or empty object
+ */
+export function getBotBooruAuthHeaders(directories) {
+    if (!directories?.root) {
+        return {};
+    }
+
+    try {
+        const secretManager = new SecretManager(directories);
+        const token = secretManager.readSecret(SECRET_KEYS.BOTBOORU_TOKEN);
+        if (!token) {
+            return {};
+        }
+
+        return {
+            'Authorization': `Bearer ${token}`,
+        };
+    } catch (error) {
+        console.warn('Failed to read BotBooru auth headers:', error);
+        return {};
+    }
+}
+
+/**
+ * Normalizes a Chub.ai search node into a lightweight favorite card descriptor.
+ * @param {any} node Raw node object from Chub.ai search API
+ * @returns {object | null} Normalized favorite card item or null if invalid
+ */
+export function normalizeChubFavoriteNode(node) {
+    if (!node || typeof node !== 'object') {
+        return null;
+    }
+
+    const fullPath = String(node.fullPath || '').trim();
+    if (!fullPath) {
+        return null;
+    }
+
+    const projectSpace = String(node.projectSpace || 'characters').toLowerCase();
+    if (projectSpace !== 'characters') {
+        return null;
+    }
+
+    const creator = fullPath.includes('/') ? fullPath.split('/')[0] : '';
+    const imageUrl = String(node.avatar_url || node.max_res_url || '').trim();
+    const relatedLorebooks = Array.isArray(node.related_lorebooks) ? node.related_lorebooks : [];
+
+    return {
+        id: String(node.id ?? fullPath),
+        provider: EXTERNAL_PROVIDERS.CHUB,
+        name: String(node.name || fullPath).trim(),
+        creator,
+        importTarget: fullPath,
+        imageUrl,
+        siteUrl: `https://chub.ai/characters/${fullPath}`,
+        hasLorebook: relatedLorebooks.length > 0,
+        tags: Array.isArray(node.topics) ? node.topics.filter(Boolean).slice(0, 8) : [],
+    };
+}
+
+/**
+ * Normalizes a BotBooru favorite post into a lightweight favorite card descriptor.
+ * Excludes standalone lorebook favorites so only character cards are listed.
+ * @param {any} post Raw post object from BotBooru favorites API
+ * @returns {object | null} Normalized favorite card item or null if not a character card
+ */
+export function normalizeBotBooruFavoritePost(post) {
+    if (!post || typeof post !== 'object') {
+        return null;
+    }
+
+    if (String(post.kind || '').toLowerCase() === 'lorebook') {
+        return null;
+    }
+
+    const id = post.id != null ? String(post.id).trim() : '';
+    if (!id) {
+        return null;
+    }
+
+    const rawName = String(post.meta_name || post.character_name || '').trim();
+    const creator = String(post.uploader_name || post.uploader_username || post.author || '').trim();
+    const filename = String(post.filename || '').trim();
+    const imageUrl = filename ? `https://botbooru.com/images/preview/640/${encodeURIComponent(filename)}` : '';
+    const linkedLorebooks = Array.isArray(post.linked_lorebooks) ? post.linked_lorebooks : [];
+    const tags = Array.isArray(post.tags)
+        ? post.tags.map(tag => (typeof tag === 'string' ? tag : tag?.name)).filter(Boolean).slice(0, 8)
+        : [];
+
+    return {
+        id,
+        provider: EXTERNAL_PROVIDERS.BOTBOORU,
+        name: rawName || `Character #${id}`,
+        creator,
+        importTarget: `https://botbooru.com/character/${id}`,
+        imageUrl,
+        siteUrl: `https://botbooru.com/character/${id}`,
+        hasLorebook: Boolean(post.has_lorebook || linkedLorebooks.length > 0),
+        tags,
+    };
+}
+
+/**
+ * Checks whether an image URL is permitted for a provider's thumbnail proxy.
+ * @param {string} provider Provider identifier
+ * @param {string} rawUrl Candidate thumbnail URL
+ * @returns {URL | null} Parsed URL if allowed, otherwise null
+ */
+export function validateThumbnailUrlForProvider(provider, rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') {
+        return null;
+    }
+
+    let parsed;
+    try {
+        parsed = new URL(rawUrl);
+    } catch {
+        return null;
+    }
+
+    if (parsed.protocol !== 'https:') {
+        return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const allowedHosts = provider === EXTERNAL_PROVIDERS.CHUB
+        ? ['chub.ai', 'avatars.charhub.io', 'charhub.io']
+        : provider === EXTERNAL_PROVIDERS.BOTBOORU
+            ? ['botbooru.com']
+            : [];
+
+    const isAllowed = allowedHosts.some(domain => host === domain || host.endsWith(`.${domain}`));
+    return isAllowed ? parsed : null;
+}
+
+/**
+ * Fetches favorite character cards from Chub.ai for the linked account.
+ * @param {string} token Chub session token
+ * @param {{ page?: number, limit?: number }} [options] Pagination options
+ * @returns {Promise<{ items: object[], page: number, limit: number, total: number | null, hasMore: boolean }>} Favorites page
+ */
+async function fetchChubFavorites(token, { page = 1, limit = 24 } = {}) {
+    const params = new URLSearchParams({
+        first: String(limit),
+        page: String(page),
+        namespace: 'characters',
+        my_favorites: 'true',
+        nsfw: 'true',
+        nsfl: 'true',
+        chub: 'true',
+        count: 'true',
+        include_forks: 'true',
+    });
+
+    const response = await fetchWithTimeout(`https://gateway.chub.ai/search?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': USER_AGENT,
+            'samwise': token,
+            'CH-API-KEY': token,
+        },
+        body: '{}',
+    });
+
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        throwForUpstreamStatus(response, json, text, 'Chub.ai', { isVerify: true });
+    }
+
+    const nodes = Array.isArray(json?.data?.nodes)
+        ? json.data.nodes
+        : (Array.isArray(json?.nodes) ? json.nodes : []);
+    const total = Number.isFinite(Number(json?.data?.count)) ? Number(json.data.count) : null;
+    const items = nodes.map(normalizeChubFavoriteNode).filter(Boolean);
+    const hasMore = total !== null ? page * limit < total : nodes.length >= limit;
+
+    return { items, page, limit, total, hasMore };
+}
+
+/**
+ * Fetches favorite character cards from BotBooru for the linked account.
+ * @param {string} token BotBooru Bearer token
+ * @param {string | number | null} externalUserId Cached external user id
+ * @param {{ page?: number, limit?: number }} [options] Pagination options
+ * @returns {Promise<{ items: object[], page: number, limit: number, total: number | null, hasMore: boolean, externalUserId: string | number | null }>} Favorites page
+ */
+async function fetchBotBooruFavorites(token, externalUserId, { page = 1, limit = 24 } = {}) {
+    let resolvedUserId = externalUserId;
+    if (resolvedUserId === null || resolvedUserId === undefined || resolvedUserId === '') {
+        const verified = await verifyBotBooru(token);
+        resolvedUserId = verified.externalUserId;
+    }
+
+    if (resolvedUserId === null || resolvedUserId === undefined || resolvedUserId === '') {
+        throw new ExternalAccountError('Could not determine BotBooru user ID for this account. Please verify your account again.', {
+            statusCode: 400,
+            code: 'MISSING_USER_ID',
+        });
+    }
+
+    const params = new URLSearchParams({
+        page: String(page),
+        per_page: String(limit),
+        hide_ai: 'false',
+    });
+
+    const response = await fetchWithTimeout(`https://botbooru.com/api/users/${encodeURIComponent(String(resolvedUserId))}/favorites?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+            'Accept': 'application/json',
+            'User-Agent': USER_AGENT,
+            'Authorization': `Bearer ${token}`,
+        },
+    });
+
+    const { json, text } = await parseJsonSafe(response);
+    if (!response.ok) {
+        if (response.status === 403) {
+            const detail = extractUpstreamError(json, text, '');
+            if (/hide|private|hidden/i.test(detail)) {
+                throw new ExternalAccountError(detail, {
+                    statusCode: 403,
+                    code: 'FAVORITES_HIDDEN',
+                });
+            }
+        }
+        throwForUpstreamStatus(response, json, text, 'BotBooru', { isVerify: true });
+    }
+
+    const rawItems = Array.isArray(json)
+        ? json
+        : (Array.isArray(json?.items) ? json.items : []);
+    const total = Array.isArray(json)
+        ? rawItems.length
+        : (Number.isFinite(Number(json?.total)) ? Number(json.total) : null);
+    const items = rawItems.map(normalizeBotBooruFavoritePost).filter(Boolean);
+    const hasMore = total !== null ? page * limit < total : rawItems.length >= limit;
+
+    return { items, page, limit, total, hasMore, externalUserId: resolvedUserId };
 }
 
 /**
@@ -790,7 +1045,7 @@ router.post('/:provider/link', async (request, response) => {
                 });
             }
 
-            const { token, username } = await config.login(identifier, password);
+            const { token, username, externalUserId = null } = await config.login(identifier, password);
             replaceSecretKey(secretManager, config.tokenKey, token, username || identifier);
 
             if (saveCredentials) {
@@ -807,6 +1062,7 @@ router.post('/:provider/link', async (request, response) => {
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                externalUserId,
                 authMode: 'credentials',
                 hasSavedCredentials: Boolean(saveCredentials),
                 lastVerifiedAt: new Date().toISOString(),
@@ -825,13 +1081,14 @@ router.post('/:provider/link', async (request, response) => {
                 });
             }
 
-            const { token, username } = await config.verify(rawToken);
+            const { token, username, externalUserId = null } = await config.verify(rawToken);
             replaceSecretKey(secretManager, config.tokenKey, token, username);
             clearSecretKey(secretManager, config.credentialsKey);
 
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                externalUserId,
                 authMode: 'token',
                 hasSavedCredentials: false,
                 lastVerifiedAt: new Date().toISOString(),
@@ -870,10 +1127,11 @@ router.post('/:provider/verify', async (request, response) => {
         }
 
         try {
-            const { username } = await config.verify(token);
+            const { username, externalUserId = null } = await config.verify(token);
             const account = updateProviderMetadata(request.user.directories, config.id, {
                 linked: true,
                 username,
+                ...(externalUserId !== null ? { externalUserId } : {}),
                 lastVerifiedAt: new Date().toISOString(),
                 status: 'connected',
                 lastError: null,
@@ -951,5 +1209,124 @@ router.post('/:provider/unlink', (request, response) => {
         return response.json({ unlinked: true, account });
     } catch (error) {
         return handleRouteError(response, error, 'Error unlinking external account');
+    }
+});
+
+router.get('/:provider/favorites', async (request, response) => {
+    try {
+        const config = getProviderConfig(request.params.provider);
+        const secretManager = new SecretManager(request.user.directories);
+        const token = secretManager.readSecret(config.tokenKey);
+        const statusMap = readExternalAccountsStatus(request.user.directories);
+        const currentAccount = statusMap[config.id];
+
+        if (!token || !currentAccount?.linked) {
+            throw new ExternalAccountError(`No ${config.label} account is currently linked.`, {
+                statusCode: 400,
+                code: 'NOT_LINKED',
+            });
+        }
+
+        if (currentAccount.status !== 'connected') {
+            throw new ExternalAccountError(`${config.label} account must be verified and connected before fetching favorites.`, {
+                statusCode: 401,
+                code: 'TOKEN_EXPIRED',
+                expired: true,
+            });
+        }
+
+        const page = Math.max(1, Number.parseInt(String(request.query.page || '1'), 10) || 1);
+        const limit = Math.min(50, Math.max(1, Number.parseInt(String(request.query.limit || '24'), 10) || 24));
+
+        try {
+            if (config.id === EXTERNAL_PROVIDERS.CHUB) {
+                const result = await fetchChubFavorites(token, { page, limit });
+                return response.json({
+                    provider: config.id,
+                    ...result,
+                });
+            }
+
+            if (config.id === EXTERNAL_PROVIDERS.BOTBOORU) {
+                const result = await fetchBotBooruFavorites(token, currentAccount.externalUserId, { page, limit });
+                if (result.externalUserId !== null && result.externalUserId !== currentAccount.externalUserId) {
+                    updateProviderMetadata(request.user.directories, config.id, {
+                        externalUserId: result.externalUserId,
+                    });
+                }
+                return response.json({
+                    provider: config.id,
+                    items: result.items,
+                    page: result.page,
+                    limit: result.limit,
+                    total: result.total,
+                    hasMore: result.hasMore,
+                });
+            }
+
+            throw new ExternalAccountError(`Favorites are not supported for ${config.label}.`, {
+                statusCode: 400,
+                code: 'UNSUPPORTED_PROVIDER',
+            });
+        } catch (error) {
+            if (error instanceof ExternalAccountError && error.expired) {
+                const account = updateProviderMetadata(request.user.directories, config.id, {
+                    linked: true,
+                    status: 'expired',
+                    lastError: error.message,
+                });
+                return response.status(401).json({
+                    error: error.message,
+                    code: error.code,
+                    expired: true,
+                    account,
+                });
+            }
+            throw error;
+        }
+    } catch (error) {
+        return handleRouteError(response, error, 'Error fetching external account favorites');
+    }
+});
+
+router.get('/:provider/thumbnail', async (request, response) => {
+    try {
+        const config = getProviderConfig(request.params.provider);
+        const parsedUrl = validateThumbnailUrlForProvider(config.id, String(request.query.url || ''));
+        if (!parsedUrl) {
+            return response.status(400).json({
+                error: 'Invalid or disallowed thumbnail URL.',
+                code: 'INVALID_THUMBNAIL_URL',
+            });
+        }
+
+        const headers = {
+            'Accept': 'image/*,*/*;q=0.8',
+            'User-Agent': USER_AGENT,
+        };
+
+        const host = parsedUrl.hostname.toLowerCase();
+        if (config.id === EXTERNAL_PROVIDERS.CHUB && (host === 'chub.ai' || host.endsWith('.chub.ai'))) {
+            Object.assign(headers, getChubAuthHeaders(request.user.directories));
+        } else if (config.id === EXTERNAL_PROVIDERS.BOTBOORU && (host === 'botbooru.com' || host.endsWith('.botbooru.com'))) {
+            Object.assign(headers, getBotBooruAuthHeaders(request.user.directories));
+        }
+
+        const upstream = await fetchWithTimeout(parsedUrl.toString(), { method: 'GET', headers }, 10000);
+        if (!upstream.ok) {
+            return response.sendStatus(upstream.status === 404 ? 404 : 502);
+        }
+
+        const contentType = upstream.headers.get('content-type') || '';
+        if (!contentType.toLowerCase().startsWith('image/')) {
+            return response.sendStatus(415);
+        }
+
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        response.set('Content-Type', contentType);
+        response.set('Cache-Control', 'private, max-age=300');
+        return response.send(buffer);
+    } catch (error) {
+        return handleRouteError(response, error, 'Error proxying external account thumbnail');
     }
 });

@@ -42,6 +42,7 @@ import {
     setWorldInfoSettings,
     world_names,
     importEmbeddedWorldInfo,
+    importEmbeddedWorldInfoForCharacter,
     checkEmbeddedWorld,
     setWorldInfoButtonClass,
     wi_anchor_position,
@@ -10456,9 +10457,11 @@ export async function swipe_right(event = null, { source, repeated, message } = 
  * Imports supported files dropped into the app window.
  * @param {File[]} files Array of files to process
  * @param {Map<File, string>} [data] Extra data to pass to the import function
- * @returns {Promise<void>}
+ * @param {object} [options] Import behavior options
+ * @param {boolean} [options.autoImportLorebook=false] Automatically import and link embedded character lorebooks to World Info
+ * @returns {Promise<string[]>} Imported character avatar filenames
  */
-export async function processDroppedFiles(files, data = new Map()) {
+export async function processDroppedFiles(files, data = new Map(), { autoImportLorebook = false } = {}) {
     const allowedMimeTypes = [
         'application/json',
         'image/png',
@@ -10489,8 +10492,19 @@ export async function processDroppedFiles(files, data = new Map()) {
 
     if (avatarFileNames.length > 0) {
         await importCharactersTags(avatarFileNames);
+        if (autoImportLorebook) {
+            for (const avatarFileName of avatarFileNames) {
+                try {
+                    await importEmbeddedWorldInfoForCharacter(avatarFileName);
+                } catch (error) {
+                    console.error('Failed to auto-import embedded lorebook:', error);
+                }
+            }
+        }
         selectImportedChar(avatarFileNames[avatarFileNames.length - 1]);
     }
+
+    return avatarFileNames;
 }
 
 /**
