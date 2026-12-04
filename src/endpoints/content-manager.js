@@ -13,6 +13,7 @@ import { write } from '../character-card-parser.js';
 import { serverDirectory } from '../server-directory.js';
 import { Jimp, JimpMime } from '../jimp.js';
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
+import { getChubAuthHeaders } from './external-accounts.js';
 
 const contentDirectory = path.join(serverDirectory, 'default/content');
 const scaffoldDirectory = path.join(serverDirectory, 'default/scaffold');
@@ -396,11 +397,11 @@ function getContentLog(contentLogPath) {
     return contentLogText.split('\n');
 }
 
-async function downloadChubLorebook(id) {
+async function downloadChubLorebook(id, authHeaders = {}) {
     const [lorebooks, creatorName, projectName] = id.split('/');
     const result = await fetch(`https://api.chub.ai/api/${lorebooks}/${creatorName}/${projectName}`, {
         method: 'GET',
-        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT },
+        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT, ...authHeaders },
     });
 
     if (!result.ok) {
@@ -420,7 +421,7 @@ async function downloadChubLorebook(id) {
     const downloadUrl = `https://api.chub.ai/api/v4/projects/${projectId}/repository/files/raw%252Fsillytavern_raw.json/raw`;
     const downloadResult = await fetch(downloadUrl, {
         method: 'GET',
-        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT },
+        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT, ...authHeaders },
     });
 
     if (!downloadResult.ok) {
@@ -437,11 +438,11 @@ async function downloadChubLorebook(id) {
     return { buffer, fileName, fileType };
 }
 
-async function downloadChubCharacter(id) {
+async function downloadChubCharacter(id, authHeaders = {}) {
     const [creatorName, projectName] = id.split('/');
     const result = await fetch(`https://api.chub.ai/api/characters/${creatorName}/${projectName}?full=true`, {
         method: 'GET',
-        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT },
+        headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT, ...authHeaders },
     });
 
     if (!result.ok) {
@@ -1019,14 +1020,15 @@ router.post('/importURL', async (request, response) => {
             result = await downloadAICCCharacter(AICCParsed);
         } else if (isChub) {
             const chubParsed = parseChubUrl(url);
+            const chubAuthHeaders = getChubAuthHeaders(request.user?.directories);
             type = chubParsed?.type;
 
             if (chubParsed?.type === 'character') {
                 console.info('Downloading chub character:', chubParsed.id);
-                result = await downloadChubCharacter(chubParsed.id);
+                result = await downloadChubCharacter(chubParsed.id, chubAuthHeaders);
             } else if (chubParsed?.type === 'lorebook') {
                 console.info('Downloading chub lorebook:', chubParsed.id);
-                result = await downloadChubLorebook(chubParsed.id);
+                result = await downloadChubLorebook(chubParsed.id, chubAuthHeaders);
             } else {
                 return response.sendStatus(404);
             }
@@ -1098,12 +1100,13 @@ router.post('/importUUID', async (request, response) => {
             const parsedUuid = parsePerchanceSlug(uuid);
             result = await downloadPerchanceCharacter(parsedUuid);
         } else {
+            const chubAuthHeaders = getChubAuthHeaders(request.user?.directories);
             if (uuidType === 'character') {
                 console.info('Downloading chub character:', uuid);
-                result = await downloadChubCharacter(uuid);
+                result = await downloadChubCharacter(uuid, chubAuthHeaders);
             } else if (uuidType === 'lorebook') {
                 console.info('Downloading chub lorebook:', uuid);
-                result = await downloadChubLorebook(uuid);
+                result = await downloadChubLorebook(uuid, chubAuthHeaders);
             } else {
                 return response.sendStatus(404);
             }

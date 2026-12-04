@@ -1,0 +1,65 @@
+<div class="externalAccountModal flex-container flexFlowColumn flexGap10">
+    <div class="flex-container alignItemsCenter justifySpaceBetween">
+        <h3 class="margin0">{{title}}</h3>
+        <a class="externalAccountSiteLink menu_button menu_button_icon" href="{{siteUrl}}" target="_blank" rel="noopener noreferrer">
+            <i class="fa-fw fa-solid fa-arrow-up-right-from-square"></i>
+            <span>{{domain}}</span>
+        </a>
+    </div>
+
+    <div class="externalAccountInfoBanner" style="display: none;"></div>
+
+    <div class="externalAccountTabs flex-container flexGap5">
+        <button type="button" class="menu_button menu_button_icon flex1 justifyCenter" data-mode="credentials">
+            <i class="fa-fw fa-solid fa-user-lock"></i>
+            <span data-i18n="Login (Username / Email)">Login (Username / Email)</span>
+        </button>
+        <button type="button" class="menu_button menu_button_icon flex1 justifyCenter" data-mode="token">
+            <i class="fa-fw fa-solid fa-key"></i>
+            <span data-i18n="Direct Token">Direct Token</span>
+        </button>
+    </div>
+
+    <form class="externalAccountForm flex-container flexFlowColumn flexGap10" action="javascript:void(0);">
+        <div class="externalAccountTabPanel flex-container flexFlowColumn flexGap10" data-panel="credentials">
+            <div>
+                <label for="externalAccountIdentifier" data-i18n="Username or Email:">Username or Email:</label>
+                <input id="externalAccountIdentifier" type="text" name="identifier" class="text_pole" placeholder="{{identifierPlaceholder}}" autocomplete="username">
+            </div>
+            <div>
+                <label for="externalAccountPassword" data-i18n="Password:">Password:</label>
+                <input id="externalAccountPassword" type="password" name="password" class="text_pole" placeholder="••••••••" autocomplete="current-password">
+            </div>
+            <label class="checkbox_label" for="externalAccountSaveCredentials">
+                <input id="externalAccountSaveCredentials" type="checkbox" name="saveCredentials">
+                <span data-i18n="Save credentials on the server to renew token automatically / with 1 click">Save credentials on the server to renew token automatically / with 1 click</span>
+            </label>
+            <small class="externalAccountHint opacity75">{{credentialsHint}}</small>
+        </div>
+
+        <div class="externalAccountTabPanel flex-container flexFlowColumn flexGap10" data-panel="token" style="display: none;">
+            <div>
+                <label for="externalAccountToken">{{tokenLabel}}</label>
+                <textarea id="externalAccountToken" name="token" class="text_pole textarea_compact" rows="3" placeholder="{{tokenPlaceholder}}"></textarea>
+                <small class="opacity75">{{tokenHint}}</small>
+            </div>
+
+            <div class="externalAccountBookmarkletBox flex-container flexFlowColumn flexGap5">
+                <strong data-i18n="Quick 1-Click Token Helper">Quick 1-Click Token Helper</strong>
+                <small class="opacity75">{{bookmarkletInstructions}}</small>
+                <div class="flex-container flexWrap flexGap5 alignItemsCenter marginTop5">
+                    <a class="externalAccountBookmarklet menu_button menu_button_icon" draggable="true" title="Drag to your bookmarks bar">
+                        <i class="fa-fw fa-solid fa-bookmark"></i>
+                        <span>{{bookmarkletLabel}}</span>
+                    </a>
+                    <button type="button" class="menu_button menu_button_icon" data-action="copy-console-snippet">
+                        <i class="fa-fw fa-solid fa-terminal"></i>
+                        <span data-i18n="Copy Console Command">Copy Console Command</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </form>
+
+    <div class="externalAccountFormError warning" style="display: none;"></div>
+</div>

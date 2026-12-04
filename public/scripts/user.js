@@ -1,4 +1,5 @@
 import { getRequestHeaders } from '../script.js';
+import { initExternalAccountsSection } from './external-accounts.js';
 import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { canViewSecrets } from './secrets.js';
 import { renderTemplateAsync } from './templates.js';
@@ -724,6 +725,8 @@ async function openUserProfile() {
         template.find('[data-require-accounts]').hide();
         template.find('.accountsDisabledHint').show();
     }
+
+    await initExternalAccountsSection(template);
 
     const popupOptions = {
         okButton: 'Close',
