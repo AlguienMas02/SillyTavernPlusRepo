@@ -184,9 +184,113 @@ describe('auth headers and router guards', () => {
 
             const badThumbRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/botbooru/thumbnail?url=${encodeURIComponent('https://evil.example/a.png')}`);
             expect(badThumbRes.status).toBe(400);
+
+            // BotBooru connected: chats route should return 400 UNSUPPORTED_PROVIDER
+            manager.writeSecret(secretsModule.SECRET_KEYS.BOTBOORU_TOKEN, 'bb-tok', 'bbuser');
+            fs.writeFileSync(
+                path.join(isolatedDir, externalAccounts.EXTERNAL_ACCOUNTS_FILE),
+                JSON.stringify({
+                    chub: { linked: true, status: 'expired', username: 'user1' },
+                    botbooru: { linked: true, status: 'connected', username: 'bbuser' },
+                }),
+                'utf-8',
+            );
+
+            const bbChatsRes = await fetch(`http://127.0.0.1:${port}/api/accounts/external/botbooru/chats`);
+            expect(bbChatsRes.status).toBe(400);
+            const bbChatsBody = await bbChatsRes.json();
+            expect(bbChatsBody.code).toBe('UNSUPPORTED_PROVIDER');
         } finally {
             await new Promise(resolve => server.close(resolve));
             fs.rmSync(isolatedDir, { recursive: true, force: true });
         }
+    });
+});
+
+describe('Chub chat normalization and JSONL conversion', () => {
+    test('normalizes Chub chat list items including active and deleted character flags', () => {
+        const active = externalAccounts.normalizeChubChatItem({
+            id: 501,
+            name: 'Tavern Night',
+            character_id: 77,
+            chat_count: 14,
+            updated_at: '2026-12-01T10:00:00Z',
+            characters: {
+                '77': {
+                    id: 77,
+                    name: 'Lyra',
+                    full_path: 'author/lyra',
+                    avatar_url: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp',
+                },
+            },
+        });
+
+        expect(active).toEqual({
+            id: '501',
+            provider: 'chub',
+            title: 'Tavern Night',
+            characterId: '77',
+            characterFullPath: 'author/lyra',
+            characterName: 'Lyra',
+            imageUrl: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp',
+            messageCount: 14,
+            updatedAt: '2026-12-01T10:00:00Z',
+            summary: '',
+            characterDeleted: false,
+        });
+
+        const deleted = externalAccounts.normalizeChubChatItem({
+            id: 502,
+            character_id: 88,
+            removed_characters: {
+                '88': { id: 88, name: 'Ghost' },
+            },
+        });
+
+        expect(deleted.characterDeleted).toBe(true);
+        expect(deleted.characterName).toBe('Ghost');
+        expect(deleted.title).toBe('Ghost');
+    });
+
+    test('converts Chub v2 chat payload to SillyTavern JSONL preserving swipes and metadata', () => {
+        const converted = externalAccounts.buildSillyTavernJsonlFromChubChat({
+            chat: {
+                id: 900,
+                name: 'Adventure',
+                character_id: 77,
+                created_at: '2026-12-01T00:00:00Z',
+                characters: {
+                    '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+                },
+            },
+            chatMessages: {
+                '1': { id: 1, parent_id: null, is_bot: true, is_main: true, speaker_id: 77, message: 'Hello!', created_at: '2026-12-01T00:01:00Z' },
+                '2': { id: 2, parent_id: 1, is_bot: false, is_main: true, speaker_id: -1, message: 'Hi Lyra', created_at: '2026-12-01T00:02:00Z' },
+                '3': { id: 3, parent_id: 2, is_bot: true, is_main: false, speaker_id: 77, message: 'Draft reply', created_at: '2026-12-01T00:03:00Z' },
+                '4': { id: 4, parent_id: 2, is_bot: true, is_main: true, speaker_id: 77, message: 'Final reply', created_at: '2026-12-01T00:04:00Z' },
+            },
+        }, { userName: 'Traveler' });
+
+        expect(converted.characterId).toBe('77');
+        expect(converted.characterFullPath).toBe('author/lyra');
+        expect(converted.messageCount).toBe(3);
+
+        const lines = converted.jsonl.split('\n').map(line => JSON.parse(line));
+        expect(lines).toHaveLength(4);
+        expect(lines[0]).toEqual({
+            user_name: 'Traveler',
+            character_name: 'Lyra',
+            create_date: '2026-12-01T00:00:00Z',
+            chat_metadata: {
+                chub_chat_id: '900',
+                chub_character_id: '77',
+                chub_full_path: 'author/lyra',
+            },
+        });
+        expect(lines[2].is_user).toBe(true);
+        expect(lines[2].name).toBe('Traveler');
+        expect(lines[3].mes).toBe('Final reply');
+        expect(lines[3].swipes).toEqual(['Draft reply', 'Final reply']);
+        expect(lines[3].swipe_id).toBe(1);
     });
 });

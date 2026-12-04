@@ -196,3 +196,13 @@
     border-color: var(--active);
     color: var(--active);
 }
+
+.externalFavoriteBadge.is-local {
+    border-color: var(--active);
+    color: var(--active);
+}
+
+.externalFavoriteBadge.is-unavailable {
+    border-color: var(--warning);
+    color: var(--warning);
+}

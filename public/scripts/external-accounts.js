@@ -1,4 +1,4 @@
-import { characters, getRequestHeaders } from '../script.js';
+import { characters, getCharacters, getRequestHeaders, importCharacterChat, name1, this_chid } from '../script.js';
 import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { readSecretState } from './secrets.js';
@@ -159,6 +159,81 @@ export function getExternalThumbnailProxyUrl(provider, imageUrl) {
     }
     const params = new URLSearchParams({ url: imageUrl });
     return `${EXTERNAL_ACCOUNTS_API}/${encodeURIComponent(provider)}/thumbnail?${params.toString()}`;
+}
+
+/**
+ * Fetches saved chats for a connected external account provider (Chub.ai).
+ * @param {string} provider Provider identifier
+ * @param {object} [options] Pagination options
+ * @param {string | null} [options.cursor=null] Cursor for next page
+ * @param {number} [options.limit=20] Page size
+ * @returns {Promise<{ provider: string, items: object[], cursor: string | null, hasMore: boolean }>} Chats payload
+ */
+export async function getExternalAccountChats(provider, { cursor = null, limit = 20 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (cursor) {
+        params.set('cursor', cursor);
+    }
+    return await requestExternalAccountsApi(`/${encodeURIComponent(provider)}/chats?${params.toString()}`, {
+        method: 'GET',
+    });
+}
+
+/**
+ * Exports a Chub.ai chat into SillyTavern JSONL format with character metadata.
+ * @param {string} provider Provider identifier
+ * @param {string} chatId External chat ID
+ * @param {{ userName?: string }} [options] Export options
+ * @returns {Promise<any>} Exported chat JSONL and character metadata
+ */
+export async function exportExternalAccountChat(provider, chatId, { userName = 'You' } = {}) {
+    return await requestExternalAccountsApi(`/${encodeURIComponent(provider)}/chats/${encodeURIComponent(chatId)}/export`, {
+        method: 'POST',
+        body: JSON.stringify({ userName }),
+    });
+}
+
+/**
+ * Matches a Chub chat's character against locally imported SillyTavern characters.
+ * Prioritizes exact Chub ID and full_path metadata, falling back to name candidates.
+ * @param {any[]} localCharacters SillyTavern characters array
+ * @param {{ characterId?: string, characterFullPath?: string, characterName?: string }} target Target Chub character info
+ * @returns {{ matchType: 'exact_id' | 'exact_path' | 'name_candidate' | 'none', character: any | null, candidates: any[] }}
+ */
+export function findLocalCharacterForChubChat(localCharacters, { characterId = '', characterFullPath = '', characterName = '' } = {}) {
+    const list = Array.isArray(localCharacters) ? localCharacters : [];
+    const normalizedId = String(characterId || '').trim();
+    const normalizedPath = String(characterFullPath || '').trim().toLowerCase();
+    const normalizedName = String(characterName || '').trim().toLowerCase();
+
+    if (normalizedId) {
+        const byId = list.find(char => {
+            const chubId = char?.data?.extensions?.chub?.id;
+            return chubId != null && String(chubId).trim() === normalizedId;
+        });
+        if (byId) {
+            return { matchType: 'exact_id', character: byId, candidates: [byId] };
+        }
+    }
+
+    if (normalizedPath) {
+        const byPath = list.find(char => {
+            const fullPath = char?.data?.extensions?.chub?.full_path;
+            return fullPath && String(fullPath).trim().toLowerCase() === normalizedPath;
+        });
+        if (byPath) {
+            return { matchType: 'exact_path', character: byPath, candidates: [byPath] };
+        }
+    }
+
+    if (normalizedName) {
+        const byName = list.filter(char => String(char?.name || '').trim().toLowerCase() === normalizedName);
+        if (byName.length > 0) {
+            return { matchType: 'name_candidate', character: byName[0], candidates: byName };
+        }
+    }
+
+    return { matchType: 'none', character: null, candidates: [] };
 }
 
 /**
@@ -404,69 +479,250 @@ export async function initExternalAccountsSection(profileTemplate) {
 
     /** @type {Record<string, any>} */
     let statusMap = {};
-    /** @type {string | null} */
-    let activeFavoritesProvider = null;
-    /** @type {Record<string, { items: any[], page: number, hasMore: boolean, total: number | null, loading: boolean, loaded: boolean, error: string, importedTargets: Set<string>, importingTargets: Set<string> }>} */
-    const favoritesStateByProvider = {};
+    /** @type {{ provider: string, kind: 'favorites' | 'chats' } | null} */
+    let activeTool = null;
+    /** @type {Record<string, { items: any[], page: number, cursor: string | null, hasMore: boolean, total: number | null, loading: boolean, loaded: boolean, error: string, importedKeys: Set<string>, importingKeys: Set<string> }>} */
+    const toolStateByKey = {};
+
+    const getToolKey = (provider, kind) => `${provider}:${kind}`;
 
     const isProviderConnected = (provider) => {
         const state = statusMap[provider];
         return Boolean(state?.linked && state?.status === 'connected');
     };
 
-    const getProviderFavState = (provider) => {
-        if (!favoritesStateByProvider[provider]) {
-            favoritesStateByProvider[provider] = {
+    const getToolState = (provider, kind) => {
+        const key = getToolKey(provider, kind);
+        if (!toolStateByKey[key]) {
+            toolStateByKey[key] = {
                 items: [],
                 page: 0,
+                cursor: null,
                 hasMore: false,
                 total: null,
                 loading: false,
                 loaded: false,
                 error: '',
-                importedTargets: new Set(),
-                importingTargets: new Set(),
+                importedKeys: new Set(),
+                importingKeys: new Set(),
             };
         }
-        return favoritesStateByProvider[provider];
+        return toolStateByKey[key];
     };
 
-    const buildFavoriteItemElement = (provider, item, favState) => {
+    const clearProviderToolCache = (provider) => {
+        delete toolStateByKey[getToolKey(provider, 'favorites')];
+        delete toolStateByKey[getToolKey(provider, 'chats')];
+    };
+
+    const resolveTargetCharacterForChat = async (exported) => {
+        if (characters.length === 0) {
+            await getCharacters();
+        }
+
+        const match = findLocalCharacterForChubChat(characters, exported);
+        if (match.matchType === 'exact_id' || match.matchType === 'exact_path') {
+            return { character: match.character, autoImportedCharacter: false };
+        }
+
+        const canDownloadFromChub = Boolean(exported.characterFullPath && !exported.characterDeleted);
+
+        if (match.matchType === 'name_candidate') {
+            const candidate = match.character;
+            if (canDownloadFromChub) {
+                const msg = t`Found an existing local character "${candidate.name}" without Chub ID metadata. Do you want to import the chat into "${candidate.name}", or import the original Chub card first?`;
+                const popup = new Popup(msg, POPUP_TYPE.CONFIRM, '', {
+                    okButton: t`Use Existing`,
+                    cancelButton: t`Cancel`,
+                    customButtons: [{ text: t`Import Chub Card`, result: POPUP_RESULT.CUSTOM1 }],
+                });
+                const choice = await popup.show();
+                if (choice === POPUP_RESULT.AFFIRMATIVE) {
+                    return { character: candidate, autoImportedCharacter: false };
+                }
+                if (choice !== POPUP_RESULT.CUSTOM1) {
+                    return null;
+                }
+            } else {
+                const confirmed = await Popup.show.confirm(
+                    t`Use Existing Character`,
+                    t`The original Chub character is unavailable, but "${candidate.name}" exists locally. Import this chat into "${candidate.name}"?`,
+                );
+                if (!confirmed) {
+                    return null;
+                }
+                return { character: candidate, autoImportedCharacter: false };
+            }
+        }
+
+        if (!canDownloadFromChub) {
+            throw new Error(t`Character "${exported.characterName}" is no longer available on Chub.ai and no matching local character was found.`);
+        }
+
+        const charImportResult = await importFromExternalUrl(exported.characterFullPath, { autoImportLorebook: true });
+        if (!charImportResult?.ok || !charImportResult.avatarFileNames?.length) {
+            throw new Error(t`Failed to import character "${exported.characterName}" from Chub.ai.`);
+        }
+
+        const importedAvatar = charImportResult.avatarFileNames[charImportResult.avatarFileNames.length - 1];
+        const importedChar = characters.find(c => c.avatar === importedAvatar) || null;
+        if (!importedChar) {
+            await getCharacters();
+        }
+
+        const resolvedChar = characters.find(c => c.avatar === importedAvatar);
+        if (!resolvedChar) {
+            throw new Error(t`Character "${exported.characterName}" was imported but could not be located in the character list.`);
+        }
+
+        return { character: resolvedChar, autoImportedCharacter: true };
+    };
+
+    const handleImportFavorite = async (provider, item, state) => {
+        const key = item.importTarget || item.id;
+        if (state.importingKeys.has(key) || !item.importTarget) {
+            return;
+        }
+
+        state.importingKeys.add(key);
+        renderToolsDropdown();
+
+        try {
+            const result = await importFromExternalUrl(item.importTarget, { autoImportLorebook: true });
+            if (result?.ok) {
+                state.importedKeys.add(key);
+                const importedAvatar = result.avatarFileNames?.[0];
+                const importedChar = importedAvatar ? characters.find(c => c.avatar === importedAvatar) : null;
+                const linkedWorld = importedChar?.data?.extensions?.world;
+                if (linkedWorld) {
+                    toastr.success(t`Imported "${item.name}" with lorebook "${linkedWorld}".`, t`Card Imported`);
+                }
+            }
+        } catch (error) {
+            console.error('Failed to import favorite card:', error);
+            toastr.error(error?.message || t`Failed to import "${item.name}".`);
+        } finally {
+            state.importingKeys.delete(key);
+            renderToolsDropdown();
+        }
+    };
+
+    const handleImportChat = async (provider, item, state) => {
+        const key = item.id;
+        if (state.importingKeys.has(key)) {
+            return;
+        }
+
+        state.importingKeys.add(key);
+        renderToolsDropdown();
+
+        try {
+            const exported = await exportExternalAccountChat(provider, item.id, { userName: name1 || 'You' });
+            const resolved = await resolveTargetCharacterForChat(exported);
+            if (!resolved) {
+                return;
+            }
+
+            const { character: targetChar, autoImportedCharacter } = resolved;
+            const jsonlFile = new File([exported.jsonl], `chub-chat-${exported.chatId}.jsonl`, {
+                type: 'application/x-jsonlines',
+            });
+
+            const formData = new FormData();
+            formData.set('file_type', 'jsonl');
+            formData.set('avatar', jsonlFile);
+            formData.set('avatar_url', targetChar.avatar);
+            formData.set('character_name', targetChar.name);
+            formData.set('user_name', name1 || 'You');
+
+            const shouldRefreshActive = this_chid !== undefined && characters[this_chid]?.avatar === targetChar.avatar;
+            const importedFiles = await importCharacterChat(formData, { refresh: shouldRefreshActive });
+            if (!importedFiles.length) {
+                throw new Error(t`Failed to save imported chat into SillyTavern.`);
+            }
+
+            state.importedKeys.add(key);
+            const chatTitle = exported.title || item.title;
+            if (autoImportedCharacter) {
+                toastr.success(
+                    t`Imported character "${targetChar.name}" and chat "${chatTitle}".`,
+                    t`Chat Imported`,
+                );
+            } else {
+                toastr.success(
+                    t`Imported chat "${chatTitle}" into existing character "${targetChar.name}".`,
+                    t`Chat Imported`,
+                );
+            }
+        } catch (error) {
+            console.error('Failed to import Chub chat:', error);
+            toastr.error(error?.message || t`Failed to import chat "${item.title}".`);
+        } finally {
+            state.importingKeys.delete(key);
+            renderToolsDropdown();
+        }
+    };
+
+    const buildToolItemElement = (provider, kind, item, state) => {
+        const isChat = kind === 'chats';
         const row = $('<div class="externalFavoriteItem flex-container alignItemsCenter"></div>');
         const thumbWrap = $('<div class="externalFavoriteThumbWrap"></div>');
+        const fallbackIcon = isChat ? 'fa-comments' : 'fa-user';
 
         if (item.imageUrl) {
             const img = $('<img class="externalFavoriteThumb" loading="lazy" alt="">');
             img.attr('src', getExternalThumbnailProxyUrl(provider, item.imageUrl));
-            img.attr('alt', item.name || '');
+            img.attr('alt', (isChat ? item.characterName : item.name) || '');
             img.on('error', () => {
-                thumbWrap.empty().append($('<i class="fa-fw fa-solid fa-user externalFavoriteThumbFallback"></i>'));
+                thumbWrap.empty().append($(`<i class="fa-fw fa-solid ${fallbackIcon} externalFavoriteThumbFallback"></i>`));
             });
             thumbWrap.append(img);
         } else {
-            thumbWrap.append($('<i class="fa-fw fa-solid fa-user externalFavoriteThumbFallback"></i>'));
+            thumbWrap.append($(`<i class="fa-fw fa-solid ${fallbackIcon} externalFavoriteThumbFallback"></i>`));
         }
 
         const info = $('<div class="externalFavoriteInfo flex1 flex-container flexFlowColumn flexNoGap"></div>');
-        const nameEl = $('<span class="externalFavoriteName"></span>').text(item.name || t`Unnamed Character`);
-        nameEl.attr('title', item.name || '');
+        const displayName = isChat ? (item.title || item.characterName) : (item.name || t`Unnamed Character`);
+        const nameEl = $('<span class="externalFavoriteName"></span>').text(displayName);
+        nameEl.attr('title', displayName);
 
         const metaEl = $('<div class="externalFavoriteMeta flex-container alignItemsCenter opacity75"></div>');
-        if (item.creator) {
-            metaEl.append($('<span></span>').text(`@${item.creator}`));
-        }
-        if (item.hasLorebook) {
-            metaEl.append(
-                $('<span class="externalFavoriteBadge"></span>')
-                    .append($('<i class="fa-fw fa-solid fa-book"></i>'))
-                    .append($('<span></span>').text(` ${t`Lorebook`}`)),
-            );
+        if (isChat) {
+            if (item.characterName) {
+                metaEl.append($('<span></span>').text(item.characterName));
+            }
+            if (item.messageCount != null) {
+                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`${item.messageCount} msgs`));
+            }
+
+            const localMatch = findLocalCharacterForChubChat(characters, item);
+            if (localMatch.matchType === 'exact_id' || localMatch.matchType === 'exact_path') {
+                metaEl.append($('<span class="externalFavoriteBadge is-local"></span>').text(t`Character in library`));
+            } else if (localMatch.matchType === 'name_candidate') {
+                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Name match found`));
+            } else if (item.characterDeleted) {
+                metaEl.append($('<span class="externalFavoriteBadge is-unavailable"></span>').text(t`Card unavailable`));
+            } else {
+                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Will import card`));
+            }
+        } else {
+            if (item.creator) {
+                metaEl.append($('<span></span>').text(`@${item.creator}`));
+            }
+            if (item.hasLorebook) {
+                metaEl.append(
+                    $('<span class="externalFavoriteBadge"></span>')
+                        .append($('<i class="fa-fw fa-solid fa-book"></i>'))
+                        .append($('<span></span>').text(` ${t`Lorebook`}`)),
+                );
+            }
         }
 
         info.append(nameEl, metaEl);
 
-        const isImporting = favState.importingTargets.has(item.importTarget);
-        const isImported = favState.importedTargets.has(item.importTarget);
+        const itemKey = isChat ? item.id : (item.importTarget || item.id);
+        const isImporting = state.importingKeys.has(itemKey);
+        const isImported = state.importedKeys.has(itemKey);
 
         const importBtn = $('<div class="menu_button menu_button_icon externalFavoriteImportBtn"></div>')
             .toggleClass('disabled', isImporting)
@@ -482,30 +738,10 @@ export async function initExternalAccountsSection(profileTemplate) {
         importBtn.append($(`<i class="${iconClass}"></i>`));
         importBtn.append($('<span></span>').text(labelText));
         importBtn.on('click', async () => {
-            if (favState.importingTargets.has(item.importTarget) || !item.importTarget) {
-                return;
-            }
-
-            favState.importingTargets.add(item.importTarget);
-            renderFavoritesDropdown();
-
-            try {
-                const result = await importFromExternalUrl(item.importTarget, { autoImportLorebook: true });
-                if (result?.ok) {
-                    favState.importedTargets.add(item.importTarget);
-                    const importedAvatar = result.avatarFileNames?.[0];
-                    const importedChar = importedAvatar ? characters.find(c => c.avatar === importedAvatar) : null;
-                    const linkedWorld = importedChar?.data?.extensions?.world;
-                    if (linkedWorld) {
-                        toastr.success(t`Imported "${item.name}" with lorebook "${linkedWorld}".`, t`Card Imported`);
-                    }
-                }
-            } catch (error) {
-                console.error('Failed to import favorite card:', error);
-                toastr.error(error?.message || t`Failed to import "${item.name}".`);
-            } finally {
-                favState.importingTargets.delete(item.importTarget);
-                renderFavoritesDropdown();
+            if (isChat) {
+                await handleImportChat(provider, item, state);
+            } else {
+                await handleImportFavorite(provider, item, state);
             }
         });
 
@@ -513,7 +749,7 @@ export async function initExternalAccountsSection(profileTemplate) {
         return row;
     };
 
-    const renderFavoritesDropdown = () => {
+    const renderToolsDropdown = () => {
         if (toolsSection.length === 0) {
             return;
         }
@@ -526,118 +762,150 @@ export async function initExternalAccountsSection(profileTemplate) {
         const filterInput = dropdown.find('.externalFavoritesFilter');
 
         toolsSection.find('.externalToolToggle').each(function () {
-            const btnProvider = String($(this).data('favorites-provider'));
-            $(this).toggleClass('active', btnProvider === activeFavoritesProvider);
+            const btnProvider = String($(this).data('tool-provider'));
+            const btnKind = String($(this).data('tool-kind'));
+            const isActive = Boolean(activeTool && activeTool.provider === btnProvider && activeTool.kind === btnKind);
+            $(this).toggleClass('active', isActive);
         });
 
-        if (!activeFavoritesProvider || !isProviderConnected(activeFavoritesProvider)) {
-            activeFavoritesProvider = null;
+        if (!activeTool || !isProviderConnected(activeTool.provider)) {
+            activeTool = null;
             dropdown.hide();
             listEl.empty();
             return;
         }
 
-        const meta = PROVIDER_META[activeFavoritesProvider];
-        const accountState = statusMap[activeFavoritesProvider];
-        const favState = getProviderFavState(activeFavoritesProvider);
+        const { provider, kind } = activeTool;
+        const meta = PROVIDER_META[provider];
+        const accountState = statusMap[provider];
+        const state = getToolState(provider, kind);
+        const isChat = kind === 'chats';
         const query = String(filterInput.val() || '').trim().toLowerCase();
 
-        titleEl.text(
-            accountState?.username
-                ? t`${meta.name} Favorites (@${accountState.username})`
-                : t`${meta.name} Favorites`,
-        );
+        const titleBase = isChat ? t`${meta.name} Chats` : t`${meta.name} Favorites`;
+        titleEl.text(accountState?.username ? `${titleBase} (@${accountState.username})` : titleBase);
 
         dropdown.show();
         listEl.empty();
 
-        if (favState.loading && favState.items.length === 0) {
-            statusEl.text(t`Loading favorites from ${meta.name}…`).show();
+        if (state.loading && state.items.length === 0) {
+            statusEl.text(
+                isChat ? t`Loading chats from ${meta.name}…` : t`Loading favorites from ${meta.name}…`,
+            ).show();
             footerEl.hide();
             return;
         }
 
-        if (favState.error && favState.items.length === 0) {
-            statusEl.text(favState.error).show();
+        if (state.error && state.items.length === 0) {
+            statusEl.text(state.error).show();
             footerEl.hide();
             return;
         }
 
         const filteredItems = query
-            ? favState.items.filter(item =>
-                String(item.name || '').toLowerCase().includes(query)
-                || String(item.creator || '').toLowerCase().includes(query),
-            )
-            : favState.items;
+            ? state.items.filter(item => {
+                const haystack = isChat
+                    ? `${item.title || ''} ${item.characterName || ''}`
+                    : `${item.name || ''} ${item.creator || ''}`;
+                return haystack.toLowerCase().includes(query);
+            })
+            : state.items;
 
         if (filteredItems.length === 0) {
             statusEl.text(
                 query
-                    ? t`No favorite cards match "${query}".`
-                    : t`No favorite character cards found in your ${meta.name} account.`,
+                    ? t`No items match "${query}".`
+                    : (isChat
+                        ? t`No chats found in your ${meta.name} account.`
+                        : t`No favorite character cards found in your ${meta.name} account.`),
             ).show();
         } else {
             statusEl.hide();
             for (const item of filteredItems) {
-                listEl.append(buildFavoriteItemElement(activeFavoritesProvider, item, favState));
+                listEl.append(buildToolItemElement(provider, kind, item, state));
             }
         }
 
         const loadMoreBtn = footerEl.find('.externalFavoritesLoadMore');
-        loadMoreBtn.toggleClass('disabled', favState.loading);
-        footerEl.toggle(favState.hasMore);
+        loadMoreBtn.toggleClass('disabled', state.loading);
+        footerEl.toggle(state.hasMore);
     };
 
-    const loadFavoritesPage = async (provider, { reset = false } = {}) => {
+    const loadToolPage = async (provider, kind, { reset = false } = {}) => {
         if (!isProviderConnected(provider)) {
             return;
         }
 
-        const favState = getProviderFavState(provider);
-        if (favState.loading) {
+        const state = getToolState(provider, kind);
+        if (state.loading) {
             return;
         }
 
-        const nextPage = reset ? 1 : (favState.page + 1);
-        favState.loading = true;
-        favState.error = '';
-        renderFavoritesDropdown();
+        state.loading = true;
+        state.error = '';
+        renderToolsDropdown();
 
         try {
-            const response = await getExternalAccountFavorites(provider, { page: nextPage, limit: 24 });
-            const incoming = Array.isArray(response.items) ? response.items : [];
-            if (reset) {
-                favState.items = incoming;
-            } else {
-                const seen = new Set(favState.items.map(item => item.importTarget || item.id));
-                for (const item of incoming) {
-                    const key = item.importTarget || item.id;
-                    if (!seen.has(key)) {
-                        seen.add(key);
-                        favState.items.push(item);
+            if (kind === 'chats') {
+                if (characters.length === 0) {
+                    await getCharacters();
+                }
+                const response = await getExternalAccountChats(provider, {
+                    cursor: reset ? null : state.cursor,
+                    limit: 20,
+                });
+                const incoming = Array.isArray(response.items) ? response.items : [];
+                if (reset) {
+                    state.items = incoming;
+                } else {
+                    const seen = new Set(state.items.map(item => item.id));
+                    for (const item of incoming) {
+                        if (!seen.has(item.id)) {
+                            seen.add(item.id);
+                            state.items.push(item);
+                        }
                     }
                 }
+                state.cursor = response.cursor ?? null;
+                state.hasMore = Boolean(response.hasMore);
+                state.loaded = true;
+            } else {
+                const nextPage = reset ? 1 : (state.page + 1);
+                const response = await getExternalAccountFavorites(provider, { page: nextPage, limit: 24 });
+                const incoming = Array.isArray(response.items) ? response.items : [];
+                if (reset) {
+                    state.items = incoming;
+                } else {
+                    const seen = new Set(state.items.map(item => item.importTarget || item.id));
+                    for (const item of incoming) {
+                        const key = item.importTarget || item.id;
+                        if (!seen.has(key)) {
+                            seen.add(key);
+                            state.items.push(item);
+                        }
+                    }
+                }
+                state.page = response.page || nextPage;
+                state.hasMore = Boolean(response.hasMore);
+                state.total = response.total ?? null;
+                state.loaded = true;
             }
-            favState.page = response.page || nextPage;
-            favState.hasMore = Boolean(response.hasMore);
-            favState.total = response.total ?? null;
-            favState.loaded = true;
         } catch (error) {
             if (error?.data?.expired && error?.data?.account) {
                 statusMap[provider] = error.data.account;
                 const card = section.find(`.externalAccountCard[data-provider="${provider}"]`);
                 renderAccountCard(card, error.data.account);
-                activeFavoritesProvider = null;
-                delete favoritesStateByProvider[provider];
+                activeTool = null;
+                clearProviderToolCache(provider);
                 renderToolsSection();
                 toastr.warning(error.message || t`Session expired. Please reconnect your account.`);
                 return;
             }
-            favState.error = error?.message || t`Failed to load favorites.`;
-            toastr.error(favState.error);
+            state.error = error?.message || t`Failed to load items.`;
+            toastr.error(state.error);
         } finally {
-            favState.loading = false;
-            renderFavoritesDropdown();
+            state.loading = false;
+            renderToolsDropdown();
         }
     };
 
@@ -649,19 +917,19 @@ export async function initExternalAccountsSection(profileTemplate) {
         let anyConnected = false;
         for (const provider of Object.keys(PROVIDER_META)) {
             const connected = isProviderConnected(provider);
-            const btn = toolsSection.find(`.externalToolToggle[data-favorites-provider="${provider}"]`);
+            const btns = toolsSection.find(`.externalToolToggle[data-tool-provider="${provider}"]`);
             const username = statusMap[provider]?.username;
-            btn.find('.externalToolAccountUser').text(username ? `(@${username})` : '');
-            btn.toggle(connected);
+            btns.find('.externalToolAccountUser').text(username ? `(@${username})` : '');
+            btns.toggle(connected);
             if (connected) {
                 anyConnected = true;
-            } else if (activeFavoritesProvider === provider) {
-                activeFavoritesProvider = null;
+            } else if (activeTool?.provider === provider) {
+                activeTool = null;
             }
         }
 
         toolsSection.toggle(anyConnected);
-        renderFavoritesDropdown();
+        renderToolsDropdown();
     };
 
     const refreshAllCards = async () => {
@@ -680,43 +948,44 @@ export async function initExternalAccountsSection(profileTemplate) {
 
     if (toolsSection.length > 0) {
         toolsSection.on('click', '.externalToolToggle', async function () {
-            const provider = String($(this).data('favorites-provider'));
+            const provider = String($(this).data('tool-provider'));
+            const kind = /** @type {'favorites' | 'chats'} */ (String($(this).data('tool-kind')));
             if (!isProviderConnected(provider)) {
                 return;
             }
 
-            if (activeFavoritesProvider === provider) {
-                activeFavoritesProvider = null;
-                renderFavoritesDropdown();
+            if (activeTool && activeTool.provider === provider && activeTool.kind === kind) {
+                activeTool = null;
+                renderToolsDropdown();
                 return;
             }
 
-            activeFavoritesProvider = provider;
+            activeTool = { provider, kind };
             toolsSection.find('.externalFavoritesFilter').val('');
-            const favState = getProviderFavState(provider);
-            if (!favState.loaded) {
-                await loadFavoritesPage(provider, { reset: true });
+            const state = getToolState(provider, kind);
+            if (!state.loaded) {
+                await loadToolPage(provider, kind, { reset: true });
             } else {
-                renderFavoritesDropdown();
+                renderToolsDropdown();
             }
         });
 
         toolsSection.on('input', '.externalFavoritesFilter', () => {
-            renderFavoritesDropdown();
+            renderToolsDropdown();
         });
 
         toolsSection.on('click', '[data-action="reload-favorites"]', async () => {
-            if (!activeFavoritesProvider) {
+            if (!activeTool) {
                 return;
             }
-            await loadFavoritesPage(activeFavoritesProvider, { reset: true });
+            await loadToolPage(activeTool.provider, activeTool.kind, { reset: true });
         });
 
         toolsSection.on('click', '.externalFavoritesLoadMore', async function () {
-            if ($(this).hasClass('disabled') || !activeFavoritesProvider) {
+            if ($(this).hasClass('disabled') || !activeTool) {
                 return;
             }
-            await loadFavoritesPage(activeFavoritesProvider, { reset: false });
+            await loadToolPage(activeTool.provider, activeTool.kind, { reset: false });
         });
     }
 
@@ -744,7 +1013,7 @@ export async function initExternalAccountsSection(profileTemplate) {
             const updated = await openLinkAccountModal(provider, currentState);
             if (updated) {
                 statusMap[provider] = updated;
-                delete favoritesStateByProvider[provider];
+                clearProviderToolCache(provider);
                 renderAccountCard(card, updated);
                 renderToolsSection();
             }
@@ -778,7 +1047,7 @@ export async function initExternalAccountsSection(profileTemplate) {
                 try {
                     const result = await refreshExternalAccount(provider);
                     statusMap[provider] = result.account;
-                    delete favoritesStateByProvider[provider];
+                    clearProviderToolCache(provider);
                     renderAccountCard(card, result.account);
                     renderToolsSection();
                     await readSecretState();
@@ -804,7 +1073,7 @@ export async function initExternalAccountsSection(profileTemplate) {
             });
             if (updated) {
                 statusMap[provider] = updated;
-                delete favoritesStateByProvider[provider];
+                clearProviderToolCache(provider);
                 renderAccountCard(card, updated);
                 renderToolsSection();
             }
@@ -824,7 +1093,7 @@ export async function initExternalAccountsSection(profileTemplate) {
             try {
                 const result = await unlinkExternalAccount(provider);
                 statusMap[provider] = result.account;
-                delete favoritesStateByProvider[provider];
+                clearProviderToolCache(provider);
                 renderAccountCard(card, result.account);
                 renderToolsSection();
                 await readSecretState();
