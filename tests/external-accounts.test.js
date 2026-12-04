@@ -7,6 +7,7 @@ import express from 'express';
 let externalAccounts;
 let contentManager;
 let secretsModule;
+let chatsModule;
 let tempDir;
 let userDirectories;
 
@@ -21,14 +22,17 @@ beforeAll(async () => {
     externalAccounts = await import('../src/endpoints/external-accounts.js');
     contentManager = await import('../src/endpoints/content-manager.js');
     secretsModule = await import('../src/endpoints/secrets.js');
+    chatsModule = await import('../src/endpoints/chats.js');
 
     userDirectories = {
         root: tempDir,
         worlds: path.join(tempDir, 'worlds'),
         characters: path.join(tempDir, 'characters'),
+        chats: path.join(tempDir, 'chats'),
     };
     fs.mkdirSync(userDirectories.worlds, { recursive: true });
     fs.mkdirSync(userDirectories.characters, { recursive: true });
+    fs.mkdirSync(userDirectories.chats, { recursive: true });
 });
 
 afterAll(() => {
@@ -292,5 +296,54 @@ describe('Chub chat normalization and JSONL conversion', () => {
         expect(lines[3].mes).toBe('Final reply');
         expect(lines[3].swipes).toEqual(['Draft reply', 'Final reply']);
         expect(lines[3].swipe_id).toBe(1);
+    });
+
+    test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
+        const uploadsDir = path.join(tempDir, 'uploads');
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        const uploadFile = path.join(uploadsDir, 'temp-chat.jsonl');
+        fs.writeFileSync(uploadFile, [
+            JSON.stringify({ user_name: 'Traveler', character_name: 'NewChar', chat_metadata: { chub_chat_id: '123' } }),
+            JSON.stringify({ name: 'NewChar', is_user: false, mes: 'Hello there' }),
+        ].join('\n'), 'utf-8');
+
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+            req.user = {
+                profile: { handle: 'test' },
+                directories: userDirectories,
+            };
+            req.file = {
+                destination: uploadsDir,
+                filename: 'temp-chat.jsonl',
+            };
+            req.body = {
+                file_type: 'jsonl',
+                avatar_url: 'NewChar.png',
+                character_name: 'NewChar',
+                user_name: 'Traveler',
+            };
+            next();
+        });
+        app.use('/api/chats', chatsModule.router);
+
+        const server = await new Promise((resolve) => {
+            const s = app.listen(0, '127.0.0.1', () => resolve(s));
+        });
+
+        try {
+            const port = server.address().port;
+            const res = await fetch(`http://127.0.0.1:${port}/api/chats/import`, { method: 'POST' });
+            expect(res.status).toBe(200);
+            const body = await res.json();
+            expect(body.res).toBe(true);
+            expect(body.fileNames).toHaveLength(1);
+
+            const targetDir = path.join(userDirectories.chats, 'NewChar');
+            expect(fs.existsSync(path.join(targetDir, body.fileNames[0]))).toBe(true);
+        } finally {
+            await new Promise(resolve => server.close(resolve));
+        }
     });
 });
