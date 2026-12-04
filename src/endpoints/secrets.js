@@ -70,6 +70,10 @@ export const SECRET_KEYS = {
     VOLCENGINE_APP_ID: 'volcengine_app_id',
     VOLCENGINE_ACCESS_KEY: 'volcengine_access_key',
     WORKERS_AI: 'api_key_workers_ai',
+    CHUB_TOKEN: 'chub_token',
+    CHUB_CREDENTIALS: 'chub_credentials',
+    BOTBOORU_TOKEN: 'botbooru_token',
+    BOTBOORU_CREDENTIALS: 'botbooru_credentials',
 };
 
 /**

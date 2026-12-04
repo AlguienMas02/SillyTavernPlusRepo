@@ -3,3 +3,82 @@
     padding: 5px 10px;
     border-radius: 5px;
 }
+
+.externalAccountCard {
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    text-align: left;
+}
+
+.externalAccountIcon {
+    font-size: 1.2em;
+    opacity: 0.9;
+}
+
+.externalAccountTitle {
+    font-weight: 600;
+}
+
+.externalAccountBadge {
+    font-size: 0.8em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    white-space: nowrap;
+}
+
+.externalAccountBadge.status-connected {
+    border-color: var(--active);
+    color: var(--active);
+}
+
+.externalAccountBadge.status-expired {
+    border-color: var(--warning);
+    color: var(--warning);
+}
+
+.externalAccountBadge.status-unlinked {
+    opacity: 0.75;
+}
+
+.externalAccountActions {
+    margin-top: 2px;
+}
+
+.externalAccountModal {
+    text-align: left;
+}
+
+.externalAccountTabs .menu_button.active {
+    border-color: var(--SmartThemeEmColor);
+    background-color: var(--white20a);
+}
+
+.externalAccountBookmarkletBox {
+    border: 1px dashed var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.externalAccountBookmarklet {
+    text-decoration: none;
+    cursor: grab;
+}
+
+.externalAccountInfoBanner {
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: var(--black30a);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 0.9em;
+}
+
+.externalAccountFormError {
+    font-size: 0.9em;
+}

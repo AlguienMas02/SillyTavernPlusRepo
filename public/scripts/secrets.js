@@ -79,6 +79,10 @@ export const SECRET_KEYS = {
     VOLCENGINE_APP_ID: 'volcengine_app_id',
     VOLCENGINE_ACCESS_KEY: 'volcengine_access_key',
     WORKERS_AI: 'api_key_workers_ai',
+    CHUB_TOKEN: 'chub_token',
+    CHUB_CREDENTIALS: 'chub_credentials',
+    BOTBOORU_TOKEN: 'botbooru_token',
+    BOTBOORU_CREDENTIALS: 'botbooru_credentials',
 };
 
 const FRIENDLY_NAMES = {
@@ -144,6 +148,10 @@ const FRIENDLY_NAMES = {
     [SECRET_KEYS.VOLCENGINE_APP_ID]: 'Volcengine App ID',
     [SECRET_KEYS.VOLCENGINE_ACCESS_KEY]: 'Volcengine Access Key',
     [SECRET_KEYS.WORKERS_AI]: 'Cloudflare Workers AI',
+    [SECRET_KEYS.CHUB_TOKEN]: 'Chub.ai Token',
+    [SECRET_KEYS.CHUB_CREDENTIALS]: 'Chub.ai Credentials',
+    [SECRET_KEYS.BOTBOORU_TOKEN]: 'BotBooru Token',
+    [SECRET_KEYS.BOTBOORU_CREDENTIALS]: 'BotBooru Credentials',
 };
 
 const INPUT_MAP = {
