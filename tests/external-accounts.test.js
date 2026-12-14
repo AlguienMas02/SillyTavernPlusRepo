@@ -556,6 +556,55 @@ describe('Chub chat normalization and JSONL conversion', () => {
         expect(item2.isGroup).toBe(false);
         expect(item2.characters).toHaveLength(1);
         expect(item2.characters[0].characterName).toBe('Pomni');
+
+        // Also handle HTTP 500 on /api/characters/{id} and nameless entries in removed_characters
+        const mockFetch500 = async (url) => {
+            if (url.includes('/api/characters/77777')) {
+                return makeResp(200, {
+                    node: {
+                        id: 77777,
+                        name: 'Depraved Pomni',
+                        fullPath: 'author/depraved-pomni',
+                        avatar_url: 'https://avatars.charhub.io/avatars/author/depraved-pomni/avatar.webp',
+                        projectSpace: 'characters',
+                    },
+                });
+            }
+            if (url.includes('/api/characters/88888')) {
+                return makeResp(500, { error: 'Internal Server Error' });
+            }
+            if (url.includes('/api/core/chats/v2/1003')) {
+                return makeResp(200, {
+                    chat: {
+                        id: 1003,
+                        name: 'Pomni',
+                        character_id: 77777,
+                        removed_characters: { '88888': { id: 88888 } },
+                    },
+                    chatMessages: {
+                        '1': { id: 1, is_bot: true, is_main: true, speaker_id: 77777, message: 'Hi' },
+                    },
+                });
+            }
+            return makeResp(404, {});
+        };
+
+        const enriched3 = await externalAccounts.enrichChubChatObject(
+            {
+                id: 1003,
+                name: 'Pomni',
+                character_id: 77777,
+                character_ids: [77777, 88888],
+                removed_characters: { '88888': { id: 88888 } },
+                chat_count: 1,
+            },
+            {},
+            { allowV2Fallback: true, fetchFn: mockFetch500 },
+        );
+        const item3 = externalAccounts.normalizeChubChatItem(enriched3);
+        expect(item3.isGroup).toBe(false);
+        expect(item3.characters).toHaveLength(1);
+        expect(item3.characters[0].characterName).toBe('Depraved Pomni');
     });
 
     test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
