@@ -7,8 +7,10 @@ import { humanizedDateTime } from './RossAscends-mods.js';
 import { readSecretState } from './secrets.js';
 import { renderTemplateAsync } from './templates.js';
 import { copyText, getUniqueName, importFromExternalUrl, uuidv4 } from './utils.js';
+import { accountStorage } from './util/AccountStorage.js';
 
 const EXTERNAL_ACCOUNTS_API = '/api/accounts/external';
+const IMPORTED_FAVORITES_STORAGE_KEY = 'ExternalAccounts_ImportedFavorites';
 
 /**
  * Provider metadata and helper snippets for UI rendering.
@@ -246,6 +248,132 @@ export function findLocalCharacterForChubChat(localCharacters, { characterId = '
         });
         if (byName.length > 0) {
             return { matchType: 'name_candidate', character: byName[0], candidates: byName };
+        }
+    }
+
+    return { matchType: 'none', character: null, candidates: [] };
+}
+
+/**
+ * Reads the persisted map of imported favorite keys -> SillyTavern avatar filenames from accountStorage.
+ * @returns {Record<string, string>}
+ */
+function getImportedFavoritesMap() {
+    try {
+        const raw = accountStorage.getItem(IMPORTED_FAVORITES_STORAGE_KEY);
+        if (!raw) {
+            return {};
+        }
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+/**
+ * Persists an imported favorite's SillyTavern avatar filename in accountStorage.
+ * @param {string} provider Provider identifier
+ * @param {string} itemKey Favorite item key
+ * @param {string} avatarFileName Imported character avatar filename
+ */
+function rememberImportedFavorite(provider, itemKey, avatarFileName) {
+    if (!provider || !itemKey || !avatarFileName) {
+        return;
+    }
+    const map = getImportedFavoritesMap();
+    map[`${provider}:${itemKey}`] = avatarFileName;
+    try {
+        accountStorage.setItem(IMPORTED_FAVORITES_STORAGE_KEY, JSON.stringify(map));
+    } catch (error) {
+        console.warn('Failed to persist imported favorite state:', error);
+    }
+}
+
+/**
+ * Matches a favorite card item (Chub.ai or BotBooru) against locally imported SillyTavern characters.
+ * Checks provider metadata (extensions.chub / extensions.botbooru), persisted import avatars still present locally,
+ * and falls back to name candidates.
+ * @param {any[]} localCharacters SillyTavern characters array
+ * @param {string} provider Provider identifier ('chub' | 'botbooru')
+ * @param {{ id?: string, name?: string, importTarget?: string, siteUrl?: string }} item Favorite item descriptor
+ * @param {Record<string, string>} [importedAvatarsMap={}] Optional persisted map of `${provider}:${key}` -> avatar
+ * @returns {{ matchType: 'exact_id' | 'exact_path' | 'name_candidate' | 'none', character: any | null, candidates: any[] }}
+ */
+export function findLocalCharacterForFavorite(localCharacters, provider, item, importedAvatarsMap = {}) {
+    const list = Array.isArray(localCharacters) ? localCharacters : [];
+    const normalizedId = String(item?.id || '').trim();
+    const itemKey = String(item?.importTarget || item?.id || '').trim();
+
+    if (provider === 'chub') {
+        const chubMatch = findLocalCharacterForChubChat(list, {
+            characterId: normalizedId,
+            characterFullPath: item?.importTarget || '',
+            characterName: item?.name || '',
+        });
+        if (chubMatch.matchType === 'exact_id' || chubMatch.matchType === 'exact_path') {
+            return chubMatch;
+        }
+
+        const rememberedAvatar = itemKey ? importedAvatarsMap[`${provider}:${itemKey}`] : '';
+        if (rememberedAvatar) {
+            const byAvatar = list.find(char => char?.avatar === rememberedAvatar);
+            if (byAvatar) {
+                return { matchType: 'exact_path', character: byAvatar, candidates: [byAvatar] };
+            }
+        }
+
+        return chubMatch;
+    }
+
+    if (provider === 'botbooru') {
+        if (normalizedId) {
+            const byId = list.find(char => {
+                const bbId = char?.data?.extensions?.botbooru?.id;
+                return bbId != null && String(bbId).trim() === normalizedId;
+            });
+            if (byId) {
+                return { matchType: 'exact_id', character: byId, candidates: [byId] };
+            }
+        }
+
+        const targetUrls = [item?.siteUrl, item?.importTarget]
+            .map(v => String(v || '').trim().toLowerCase())
+            .filter(Boolean);
+        if (targetUrls.length > 0) {
+            const byUrl = list.find(char => {
+                const bbUrl = String(char?.data?.extensions?.botbooru?.url || '').trim().toLowerCase();
+                const sourceUrl = String(char?.data?.extensions?.source_url || '').trim().toLowerCase();
+                return (bbUrl && targetUrls.includes(bbUrl)) || (sourceUrl && targetUrls.includes(sourceUrl));
+            });
+            if (byUrl) {
+                return { matchType: 'exact_path', character: byUrl, candidates: [byUrl] };
+            }
+        }
+
+        const rememberedAvatar = itemKey ? importedAvatarsMap[`${provider}:${itemKey}`] : '';
+        if (rememberedAvatar) {
+            const byAvatar = list.find(char => char?.avatar === rememberedAvatar);
+            if (byAvatar) {
+                return { matchType: 'exact_path', character: byAvatar, candidates: [byAvatar] };
+            }
+        }
+
+        const normalizedName = String(item?.name || '').trim().toLowerCase();
+        if (normalizedName) {
+            const byName = list.filter(char => {
+                if (String(char?.name || '').trim().toLowerCase() !== normalizedName) {
+                    return false;
+                }
+                const bbId = char?.data?.extensions?.botbooru?.id;
+                if (normalizedId && bbId != null && String(bbId).trim() !== normalizedId) {
+                    return false;
+                }
+                return true;
+            });
+            if (byName.length > 0) {
+                return { matchType: 'name_candidate', character: byName[0], candidates: byName };
+            }
         }
     }
 
@@ -822,14 +950,48 @@ export async function initExternalAccountsSection(profileTemplate) {
             return;
         }
 
+        if (characters.length === 0) {
+            await getCharacters();
+        }
+
+        const localMatch = findLocalCharacterForFavorite(characters, provider, item, getImportedFavoritesMap());
+        const isAlreadyImported = state.importedKeys.has(key)
+            || localMatch.matchType === 'exact_id'
+            || localMatch.matchType === 'exact_path';
+
+        if (isAlreadyImported) {
+            const existingName = localMatch.character?.name || item.name;
+            const confirmed = await Popup.show.confirm(
+                t`Already in Library`,
+                t`"${existingName}" is already in your library. Do you want to import another copy?`,
+            );
+            if (!confirmed) {
+                return;
+            }
+        } else if (localMatch.matchType === 'name_candidate') {
+            const confirmed = await Popup.show.confirm(
+                t`Character Already Exists`,
+                t`A character named "${localMatch.character.name}" already exists in your library. Do you want to import "${item.name}" anyway?`,
+            );
+            if (!confirmed) {
+                return;
+            }
+        }
+
         state.importingKeys.add(key);
         renderToolsDropdown();
 
         try {
-            const result = await importFromExternalUrl(item.importTarget, { autoImportLorebook: true });
+            const importUrl = provider === 'chub'
+                ? buildChubCharacterImportUrl(item.importTarget)
+                : item.importTarget;
+            const result = await importFromExternalUrl(importUrl, { autoImportLorebook: true });
             if (result?.ok) {
                 state.importedKeys.add(key);
                 const importedAvatar = result.avatarFileNames?.[0];
+                if (importedAvatar) {
+                    rememberImportedFavorite(provider, key, importedAvatar);
+                }
                 const importedChar = importedAvatar ? characters.find(c => c.avatar === importedAvatar) : null;
                 const linkedWorld = importedChar?.data?.extensions?.world;
                 if (linkedWorld) {
@@ -1020,6 +1182,9 @@ export async function initExternalAccountsSection(profileTemplate) {
         nameEl.attr('title', displayName);
 
         const metaEl = $('<div class="externalFavoriteMeta flex-container alignItemsCenter opacity75"></div>');
+        const itemKey = isChat ? item.id : (item.importTarget || item.id);
+        let favoriteInLibrary = false;
+
         if (isChat) {
             if (isGroupChat && Array.isArray(item.characters) && item.characters.length > 0) {
                 const charNamesText = item.characters.map(c => c.characterName).filter(Boolean).join(', ');
@@ -1078,13 +1243,20 @@ export async function initExternalAccountsSection(profileTemplate) {
                         .append($('<span></span>').text(` ${t`Lorebook`}`)),
                 );
             }
+
+            const favMatch = findLocalCharacterForFavorite(characters, provider, item, getImportedFavoritesMap());
+            if (favMatch.matchType === 'exact_id' || favMatch.matchType === 'exact_path') {
+                favoriteInLibrary = true;
+                metaEl.append($('<span class="externalFavoriteBadge is-local"></span>').text(t`In library`));
+            } else if (favMatch.matchType === 'name_candidate') {
+                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Name match found`));
+            }
         }
 
         info.append(nameEl, metaEl);
 
-        const itemKey = isChat ? item.id : (item.importTarget || item.id);
         const isImporting = state.importingKeys.has(itemKey);
-        const isImported = state.importedKeys.has(itemKey);
+        const isImported = state.importedKeys.has(itemKey) || favoriteInLibrary;
 
         const importBtn = $('<div class="menu_button menu_button_icon externalFavoriteImportBtn"></div>')
             .toggleClass('disabled', isImporting)
@@ -1211,10 +1383,11 @@ export async function initExternalAccountsSection(profileTemplate) {
         renderToolsDropdown();
 
         try {
+            if (characters.length === 0) {
+                await getCharacters();
+            }
+
             if (kind === 'chats') {
-                if (characters.length === 0) {
-                    await getCharacters();
-                }
                 const response = await getExternalAccountChats(provider, {
                     cursor: reset ? null : state.cursor,
                     limit: 20,
