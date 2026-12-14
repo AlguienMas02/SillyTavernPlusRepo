@@ -440,7 +440,8 @@ async function downloadChubLorebook(id, authHeaders = {}) {
 }
 
 async function downloadChubCharacter(id, authHeaders = {}) {
-    const [creatorName, projectName] = id.split('/');
+    const cleanId = String(id || '').replace(/^\/+|\/+$/g, '');
+    const [creatorName, projectName] = cleanId.split('/');
     const result = await fetch(`https://api.chub.ai/api/characters/${creatorName}/${projectName}?full=true`, {
         method: 'GET',
         headers: { 'Accept': 'application/json', 'User-Agent': USER_AGENT, ...authHeaders },
@@ -483,6 +484,19 @@ async function downloadChubCharacter(id, authHeaders = {}) {
         }
     }
 
+    const rawExtensions = definition.extensions && typeof definition.extensions === 'object' ? definition.extensions : {};
+    const rawChubExt = rawExtensions.chub && typeof rawExtensions.chub === 'object' ? rawExtensions.chub : {};
+    const resolvedChubId = rawChubExt.id ?? metadata.node?.id;
+    const resolvedChubPath = rawChubExt.full_path || metadata.node?.fullPath || cleanId;
+    const extensions = {
+        ...rawExtensions,
+        chub: {
+            ...rawChubExt,
+            ...(resolvedChubId != null ? { id: resolvedChubId } : {}),
+            ...(resolvedChubPath ? { full_path: resolvedChubPath } : {}),
+        },
+    };
+
     /** @type {TavernCardV2} */
     const characterCard = {
         data: {
@@ -500,7 +514,7 @@ async function downloadChubCharacter(id, authHeaders = {}) {
             creator: creatorName,
             character_version: '',
             character_book: characterBook,
-            extensions: definition.extensions,
+            extensions,
         },
         spec: 'chara_card_v2',
         spec_version: '2.0',

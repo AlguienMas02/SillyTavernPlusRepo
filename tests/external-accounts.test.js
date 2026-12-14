@@ -241,7 +241,38 @@ describe('Chub chat normalization and JSONL conversion', () => {
             updatedAt: '2026-12-01T10:00:00Z',
             summary: '',
             characterDeleted: false,
+            isGroup: false,
+            characters: [
+                {
+                    characterId: '77',
+                    characterFullPath: 'author/lyra',
+                    characterName: 'Lyra',
+                    imageUrl: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp',
+                    characterDeleted: false,
+                    isPrimary: true,
+                },
+            ],
         });
+
+        const groupItem = externalAccounts.normalizeChubChatItem({
+            id: 503,
+            name: 'Party Quest',
+            character_id: 77,
+            chat_count: 25,
+            characters: {
+                '77': { id: 77, name: 'Lyra', full_path: 'author/lyra', avatar_url: 'https://avatars.charhub.io/avatars/author/lyra/avatar.webp' },
+                '78': { id: 78, name: 'Kael', full_path: 'author/kael', avatar_url: 'https://avatars.charhub.io/avatars/author/kael/avatar.webp' },
+            },
+            removed_characters: {
+                '88': { id: 88, name: 'Ghost' },
+            },
+        });
+
+        expect(groupItem.isGroup).toBe(true);
+        expect(groupItem.characters).toHaveLength(3);
+        expect(groupItem.characters.map(c => c.characterName)).toEqual(['Lyra', 'Kael', 'Ghost']);
+        expect(groupItem.characters[0].isPrimary).toBe(true);
+        expect(groupItem.characters[2].characterDeleted).toBe(true);
 
         const deleted = externalAccounts.normalizeChubChatItem({
             id: 502,
@@ -296,6 +327,72 @@ describe('Chub chat normalization and JSONL conversion', () => {
         expect(lines[3].mes).toBe('Final reply');
         expect(lines[3].swipes).toEqual(['Draft reply', 'Final reply']);
         expect(lines[3].swipe_id).toBe(1);
+    });
+
+    test('converts multi-character Chub group chat preserving all characters and per-message speaker attribution', () => {
+        const converted = externalAccounts.buildSillyTavernJsonlFromChubChat({
+            chat: {
+                id: 901,
+                name: 'Council Meeting',
+                character_id: 77,
+                created_at: '2026-12-01T00:00:00Z',
+                characters: {
+                    '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+                    '78': { id: 78, name: 'Kael', full_path: 'author/kael' },
+                    '79': { id: 79, name: 'Silent', full_path: 'author/silent' },
+                },
+            },
+            chatMessages: {
+                '1': { id: 1, parent_id: null, is_bot: true, is_main: true, speaker_id: 77, message: 'Welcome.', created_at: '2026-12-01T00:01:00Z' },
+                '2': { id: 2, parent_id: 1, is_bot: false, is_main: true, speaker_id: -1, message: 'Thanks!', created_at: '2026-12-01T00:02:00Z' },
+                '3': { id: 3, parent_id: 2, is_bot: true, is_main: true, speaker_id: 78, message: 'Let us begin.', created_at: '2026-12-01T00:03:00Z' },
+                '4': { id: 4, parent_id: 3, is_bot: true, is_main: true, speaker_id: 99, speaker_name: 'Mystery', message: 'Wait for me!', created_at: '2026-12-01T00:04:00Z' },
+            },
+        }, { userName: 'Traveler' });
+
+        expect(converted.isGroup).toBe(true);
+        expect(converted.characters.map(c => c.characterId)).toEqual(['77', '78', '79', '99']);
+        expect(converted.messages).toHaveLength(4);
+        expect(converted.messages[0].name).toBe('Lyra');
+        expect(converted.messages[0].speakerCharacterId).toBe('77');
+        expect(converted.messages[0].speakerFullPath).toBe('author/lyra');
+        expect(converted.messages[1].is_user).toBe(true);
+        expect(converted.messages[1].name).toBe('Traveler');
+        expect(converted.messages[2].name).toBe('Kael');
+        expect(converted.messages[2].speakerCharacterId).toBe('78');
+        expect(converted.messages[2].speakerFullPath).toBe('author/kael');
+        expect(converted.messages[3].name).toBe('Mystery');
+        expect(converted.messages[3].speakerCharacterId).toBe('99');
+        expect(converted.header.chat_metadata.chub_is_group).toBe(true);
+        expect(converted.header.chat_metadata.chub_characters).toHaveLength(4);
+    });
+
+    test('extractChubChatCharacters handles array character collections, character_ids, and deduplication', () => {
+        const extracted = externalAccounts.extractChubChatCharacters({
+            id: 902,
+            character_id: 20,
+            characters: [
+                { id: 10, name: 'Alpha', fullPath: 'u/alpha' },
+                { id: 20, name: 'Beta', full_path: 'u/beta' },
+            ],
+            removed_characters: {
+                '20': { id: 20, name: 'Beta Old' },
+                '30': { id: 30, name: 'Gamma' },
+            },
+            character_ids: [10, 20, 40],
+        }, [
+            { id: 1, is_bot: true, is_main: true, speaker_id: 50, speaker_name: 'Delta' },
+        ]);
+
+        // Primary character (20) should be ordered first and remain active despite also appearing in removed_characters
+        expect(extracted[0].characterId).toBe('20');
+        expect(extracted[0].characterName).toBe('Beta');
+        expect(extracted[0].characterDeleted).toBe(false);
+        expect(extracted[0].isPrimary).toBe(true);
+
+        expect(extracted.map(c => c.characterId)).toEqual(['20', '10', '30', '40', '50']);
+        expect(extracted.find(c => c.characterId === '30').characterDeleted).toBe(true);
+        expect(extracted.find(c => c.characterId === '50').characterName).toBe('Delta');
     });
 
     test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
