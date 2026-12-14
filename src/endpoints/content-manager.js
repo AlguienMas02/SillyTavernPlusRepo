@@ -9,7 +9,7 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { getConfigValue, color, setPermissionsSync, isValidUrl } from '../util.js';
-import { write } from '../character-card-parser.js';
+import { read, write } from '../character-card-parser.js';
 import { serverDirectory } from '../server-directory.js';
 import { Jimp, JimpMime } from '../jimp.js';
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
@@ -561,6 +561,40 @@ export function parseBotBooruUrl(url) {
 }
 
 /**
+ * Injects BotBooru source metadata (extensions.botbooru.id and url) into a downloaded PNG card buffer.
+ * @param {Buffer} buffer Raw PNG character card buffer
+ * @param {string} id BotBooru post ID
+ * @returns {Buffer} Annotated PNG buffer (or original buffer if metadata cannot be parsed)
+ */
+export function annotateBotBooruCardBuffer(buffer, id) {
+    try {
+        const rawJson = read(buffer);
+        const card = JSON.parse(rawJson);
+        if (!card || typeof card !== 'object') {
+            return buffer;
+        }
+
+        const target = card.data && typeof card.data === 'object' ? card.data : card;
+        const extensions = target.extensions && typeof target.extensions === 'object' ? target.extensions : {};
+        const existingBotBooru = extensions.botbooru && typeof extensions.botbooru === 'object' ? extensions.botbooru : {};
+        const normalizedId = String(id).trim();
+
+        target.extensions = {
+            ...extensions,
+            botbooru: {
+                ...existingBotBooru,
+                id: normalizedId,
+                url: `https://botbooru.com/character/${normalizedId}`,
+            },
+        };
+
+        return write(buffer, JSON.stringify(card));
+    } catch {
+        return buffer;
+    }
+}
+
+/**
  * Downloads a character PNG card (including embedded/linked lorebooks) from BotBooru.
  * @param {string} id BotBooru numeric post ID
  * @param {Record<string, string>} [authHeaders] Optional Bearer authorization headers
@@ -582,12 +616,14 @@ async function downloadBotBooruCharacter(id, authHeaders = {}) {
         throw new Error(`Failed to download BotBooru character (HTTP ${result.status})`);
     }
 
-    const buffer = Buffer.from(await result.arrayBuffer());
+    const rawBuffer = Buffer.from(await result.arrayBuffer());
     const contentType = (result.headers.get('content-type') || 'image/png').split(';')[0].trim();
-    const isPngMagic = buffer.length >= 4 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isPngMagic = rawBuffer.length >= 4 && rawBuffer[0] === 0x89 && rawBuffer[1] === 0x50 && rawBuffer[2] === 0x4e && rawBuffer[3] === 0x47;
     if (!contentType.startsWith('image/') && !isPngMagic) {
         throw new Error('BotBooru did not return a valid character card image');
     }
+
+    const buffer = annotateBotBooruCardBuffer(rawBuffer, id);
 
     const disposition = result.headers.get('content-disposition') || '';
     const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);

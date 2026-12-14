@@ -131,6 +131,34 @@ describe('parseBotBooruUrl', () => {
         expect(contentManager.parseBotBooruUrl('https://botbooru.com/lorebook/12')).toBeNull();
         expect(contentManager.parseBotBooruUrl('https://example.com/character/12345')).toBeNull();
     });
+
+    test('annotateBotBooruCardBuffer embeds botbooru metadata while preserving card fields', async () => {
+        const cardParser = await import('../src/character-card-parser.js');
+        const basePng = fs.readFileSync(path.resolve('public/img/ai4.png'));
+        const originalCard = {
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: {
+                name: 'Selene',
+                description: 'Space explorer',
+                extensions: { custom_flag: true },
+            },
+        };
+        const pngWithCard = cardParser.write(basePng, JSON.stringify(originalCard));
+        const annotated = contentManager.annotateBotBooruCardBuffer(pngWithCard, '36668');
+        const parsed = JSON.parse(cardParser.read(annotated));
+
+        expect(parsed.data.name).toBe('Selene');
+        expect(parsed.data.extensions.custom_flag).toBe(true);
+        expect(parsed.data.extensions.botbooru).toEqual({
+            id: '36668',
+            url: 'https://botbooru.com/character/36668',
+        });
+
+        // Non-PNG/invalid buffer should fall back cleanly without throwing
+        const invalid = Buffer.from('not-a-png');
+        expect(contentManager.annotateBotBooruCardBuffer(invalid, '1')).toEqual(invalid);
+    });
 });
 
 describe('auth headers and router guards', () => {
