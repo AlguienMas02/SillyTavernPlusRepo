@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[English](readme.md) | [German](readme-de_de.md) | 中文 | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
+[English](readme.md) | [Español](readme-es_es.md) | [German](readme-de_de.md) | 中文 | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
 
 [![GitHub Stars](https://img.shields.io/github/stars/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/forks)
@@ -21,6 +21,29 @@
 SillyTavern 为众多 LLM API（KoboldAI/CPP、Horde、NovelAI、Ooba、Tabby、OpenAI、OpenRouter、Claude、Mistral 等）提供统一界面，拥有移动设备友好的布局、视觉小说模式、Automatic1111 & ComfyUI API 图像生成集成、TTS、世界书（lorebooks）、可自定义的 UI、自动翻译、超乎您想象的丰富 Prompt 选项，以及通过第三方扩展实现的无限增长潜力。
 
 我们有一个[文档网站](https://docs.sillytavern.app/)来回答您的大部分问题并帮助您入门。
+
+## 本分支新增功能（SillyTavernPlus）
+
+本分支新增了针对 **Chub.ai** 和 **BotBooru** 的**外部账号绑定与高级导入模块**：
+
+### 1. 外部账号绑定（Chub.ai 与 BotBooru）
+* 在 **User Settings → Account** 中新增 **External Accounts** 区域（详细指南见 [EXTERNAL_ACCOUNTS.md](../EXTERNAL_ACCOUNTS.md)）。
+* **两种登录方式：** 用户名/邮箱和密码登录（支持在服务端保存凭据以便**一键续期** `Renew Token`），以及 **Direct Token**（推荐用于 Chub.ai 的 Google/GitHub/Apple OAuth 账号或 BotBooru Bearer JWT，内置**一键书签工具**和 DevTools 控制台命令）。
+* 状态管理（`Connected` / `Session expired` / `Not linked`）、**Verify**、**Renew Token**、**Edit**、**Unlink**（`/api/accounts/external/*`），并在通过 URL/UUID 导入时自动附带认证请求头。
+
+### 2. 收藏浏览与 Lorebook 自动导入
+* 提供 **Chub.ai Favorites** 和 **BotBooru Favorites** 面板，支持安全 HTTPS 缩略图代理、关键词筛选、分页加载（**Load more**）及**一键导入角色卡**。
+* 支持 **BotBooru URL 导入**，并自动将内嵌 `character_book` 或 Chub 的 `related_lorebooks` 导入 World Info 并关联到角色。
+
+### 3. Chub.ai 聊天导入（单聊与群聊）
+* 提供 **Chub.ai Chats** 面板，支持游标分页、按标题或任意参与角色名称过滤、消息数显示以及本地库匹配提示。
+* 将 Chub v2 聊天转换为 SillyTavern `.jsonl`，完整保留 **swipes**（多条重生成）与元数据；支持按 `chub.id`、`full_path` 或名称智能匹配并自动下载缺失角色卡（同时保留 `extensions.chub.id` 和 `full_path`）。
+* **完整支持群聊（多角色）：** 自动识别多角色聊天，解析并导入**所有**参与角色，创建 SillyTavern 群组（`/api/groups/create` + `/api/chats/group/save`），并将每条 Bot 消息准确分配给对应角色（`name`、`original_avatar`、`force_avatar`、`gen_id`）。
+
+### 配置与注意事项
+* **多用户配置（`config.yaml`）：** 同时支持单用户模式（`enableUserAccounts: false`，使用 `default-user`）和多用户模式（`enableUserAccounts: true`）。如需启用多账号隔离与完整资料管理，请在 `config.yaml` 中设置 `enableUserAccounts: true` 并重启服务器。
+* **安全与 OAuth：** Chub.ai 的 OAuth 账号请使用 **Direct Token**；令牌和凭据仅保存在服务端的 `secrets.json` 中（绝不通过 HTTP 返回），非敏感状态保存在 `external-accounts.json`。
+* **已删除角色与测试：** Chub 上已删除的角色会尝试匹配本地角色或在群聊中保留原名与默认头像；单元测试位于 [tests/external-accounts.test.js](../tests/external-accounts.test.js)（运行前需先执行 `npm --prefix tests install`）。
 
 ## SillyTavern 是什么？
 

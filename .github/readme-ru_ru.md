@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[English](readme.md) | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | Русский | [한국어](readme-ko_kr.md)
+[English](readme.md) | [Español](readme-es_es.md) | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | Русский | [한국어](readme-ko_kr.md)
 
 [![GitHub Stars](https://img.shields.io/github/stars/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/forks)
@@ -21,6 +21,29 @@
 SillyTavern предоставляет единый интерфейс для многих LLM API (KoboldAI/CPP, Horde, NovelAI, Ooba, Tabby, OpenAI, OpenRouter, Claude, Mistral и других), мобайл-френдли макет, режим визуальной новеллы, интеграцию с генерацией изображений через API Automatic1111 и ComfyUI, TTS, WorldInfo (лорбуки), кастомизируемый UI, автоперевод, тончайшую настройку промптов, и возможность устанавливать расширения.
 
 Чтобы помочь вам быстрее разобраться в SillyTavern, мы создали [сайт с документацией](https://docs.sillytavern.app/). Ответы на большинство вопросов можно найти там.
+
+## Нововведения в этом форке (SillyTavernPlus)
+
+Этот форк добавляет модуль **привязки внешних аккаунтов и расширенного импорта** для **Chub.ai** и **BotBooru**:
+
+### 1. Привязка внешних аккаунтов (Chub.ai и BotBooru)
+* Раздел **External Accounts** в **User Settings → Account** (подробное руководство: [EXTERNAL_ACCOUNTS.md](../EXTERNAL_ACCOUNTS.md)).
+* **Два способа входа:** логин/пароль (с опцией сохранения учётных данных на сервере для обновления токена в **1 клик** через **Renew Token**) и **Direct Token** (рекомендуется для OAuth-аккаунтов Chub.ai — Google, GitHub, Apple — или Bearer JWT для BotBooru; включает **букмарклет в 1 клик** и сниппет для консоли DevTools).
+* Управление сессией (`Connected`, `Session expired`, `Not linked`), **Verify**, **Renew Token**, **Edit**, **Unlink** через `/api/accounts/external/*` и автоматическая передача токена при импорте по URL/UUID.
+
+### 2. Импорт избранного и авто-импорт лорбуков
+* Вкладки **Chub.ai Favorites** и **BotBooru Favorites** с безопасным HTTPS-прокси миниатюр, поиском, пагинацией (**Load more**) и импортом карточек в **1 клик**.
+* Поддержка импорта по URL с **BotBooru** и автоматический перенос встроенных `character_book` или `related_lorebooks` с Chub в World Info с привязкой к персонажу.
+
+### 3. Импорт чатов Chub.ai (одиночных и групповых)
+* Вкладка **Chub.ai Chats** с курсорной пагинацией, фильтрацией по названию и именам участников, счётчиком сообщений и статусом совпадений в локальной библиотеке.
+* Конвертация чатов Chub v2 в `.jsonl` SillyTavern с сохранением **свайпов** и метаданных; умный подбор персонажей по `chub.id`, `full_path` или имени либо автоматическая загрузка карточек (с сохранением `extensions.chub.id` и `full_path`).
+* **Полная поддержка групповых чатов:** определяет мульти-персонажные чаты на Chub, импортирует **всех** участников, создаёт группу в SillyTavern (`/api/groups/create` + `/api/chats/group/save`) и привязывает каждое сообщение бота к нужному персонажу (`name`, `original_avatar`, `force_avatar`, `gen_id`).
+
+### Конфигурация и важные замечания
+* **Многопользовательский режим (`config.yaml`):** функция работает как в однопользовательском режиме (`enableUserAccounts: false`, `default-user`), так и в многопользовательском (`enableUserAccounts: true` — укажите в `config.yaml` и перезапустите сервер для раздельных аккаунтов).
+* **Безопасность и OAuth:** для OAuth на Chub.ai используйте **Direct Token**; токены и пароли хранятся только на сервере в `secrets.json` (не возвращаются по HTTP), а несекретные метаданные — в `external-accounts.json`.
+* **Удалённые персонажи и тесты:** недоступные на Chub персонажи ищутся локально или сохраняют имя со стандартным аватаром в групповом чате; модульные тесты находятся в [tests/external-accounts.test.js](../tests/external-accounts.test.js) (`npm --prefix tests install`).
 
 ## Что такое SillyTavern?
 

@@ -4,7 +4,7 @@
 
 <div align="center">
 
-English | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
+English | [Español](readme-es_es.md) | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
 
 [![GitHub Stars](https://img.shields.io/github/stars/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/forks)
@@ -18,6 +18,40 @@ English | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文]
 SillyTavern provides a single unified interface for many LLM APIs (KoboldAI/CPP, Horde, NovelAI, Ooba, Tabby, OpenAI, OpenRouter, Claude, Mistral and more), a mobile-friendly layout, Visual Novel Mode, Automatic1111 & ComfyUI API image generation integration, TTS, WorldInfo (lorebooks), customizable UI, auto-translate, more prompt options than you'd ever want or need, and endless growth potential via third-party extensions.
 
 We have a [Documentation website](https://docs.sillytavern.app/) to answer most of your questions and help you get started.
+
+## Fork Additions (SillyTavernPlus)
+
+This fork adds an integrated **External Accounts & Advanced Import** module for **Chub.ai** and **BotBooru**:
+
+### 1. External Account Linking (Chub.ai & BotBooru)
+* **External Accounts** section inside **User Settings → Account** (step-by-step guide in [EXTERNAL_ACCOUNTS.md](../EXTERNAL_ACCOUNTS.md)).
+* **Two authentication methods:**
+  * **Login (Username / Email & Password):** direct sign-in with an option to save credentials on the server for **1-click token renewal** (`Renew Token`).
+  * **Direct Token:** recommended for Chub.ai OAuth accounts (**Google, GitHub, Apple**) or as a Bearer JWT fallback for BotBooru. Includes a **1-click bookmarklet**, DevTools console snippet, and manual token instructions (`URQL_TOKEN` / `samwise` on Chub.ai; `access_token` / `token` on BotBooru).
+* **Session management:** live status badges (`Connected`, `Session expired`, `Not linked`), **Verify**, **Renew Token**, **Edit**, and **Unlink**.
+* **Backend routes under `/api/accounts/external/*`** and automatic auth header injection when importing Chub.ai or BotBooru URLs/UUIDs via SillyTavern's content manager.
+
+### 2. Favorites Browser & Auto-Lorebook Import
+* **Chub.ai Favorites** and **BotBooru Favorites** panels in the Account modal with server-proxied thumbnails (HTTPS + allowlisted domains only), text filtering, pagination (**Load more**), and **1-click card import**.
+* **BotBooru URL import** support (`botbooru.com/character/...`, `download/png/...`).
+* **Automatic Lorebook (World Info) import:** importing cards from favorites or chats automatically imports embedded `character_book` entries or Chub `related_lorebooks` into World Info and links them to the character.
+
+### 3. Chub.ai Chat Import (Solo & Group Chats)
+* **Chub.ai Chats** panel with cursor-based pagination, search filtering across titles and all participant names, message counts, and local library match badges.
+* **Chub v2 → SillyTavern `.jsonl` conversion** preserving **swipes** (alternative regenerations), timestamps, and metadata (`chub_chat_id`, `chub_character_id`, `chub_full_path`).
+* **Smart character matching & auto-download:** matches local characters by `chub.id`, `full_path`, or non-conflicting name, or downloads missing cards while preserving `extensions.chub.id` and `extensions.chub.full_path`.
+* **Full Group Chat (multi-character) support:** automatically detects multi-character Chub chats, resolves or imports **all** participating characters, creates a SillyTavern group (`/api/groups/create`) with every character in `members`, saves the group chat (`/api/chats/group/save`), and attributes each bot message to its speaker (`name`, `original_avatar`, `force_avatar`, and `gen_id`).
+* Automatic creation of the character chat directory in `/api/chats/import` when importing `.jsonl` files into a character without prior chats.
+
+### Configuration & Things to Keep in Mind
+* **Multi-user & `config.yaml`:** external account linking works in **both** single-user mode (`enableUserAccounts: false`, under `default-user`) and multi-user mode (`enableUserAccounts: true`, isolating tokens and chats per account). To enable separate user accounts and full profile/password management, set in `config.yaml` and restart the server:
+  ```yaml
+  enableUserAccounts: true
+  ```
+* **Chub.ai OAuth accounts (Google / GitHub / Apple):** always use the **Direct Token** tab (bookmarklet or console snippet), as OAuth logins do not have a server-usable password.
+* **Secure secret storage:** tokens and saved credentials (`chub_token`, `chub_credentials`, `botbooru_token`, `botbooru_credentials`) are stored strictly in the user's server-side `secrets.json` (never returned over HTTP or exportable); non-sensitive state is stored in `external-accounts.json`.
+* **Deleted/unavailable Chub characters:** if a character is no longer available on Chub (`removed_characters` or `404`), SillyTavern tries to match a local copy; in partial group imports, available characters are added to the group and messages from unavailable characters retain their original speaker name with the default avatar.
+* **Unit tests:** located in [tests/external-accounts.test.js](../tests/external-accounts.test.js) (run `npm --prefix tests install` before running Jest with `npm --prefix tests run test:unit`).
 
 ## What is SillyTavern?
 

@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[English](readme.md) | German | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
+[English](readme.md) | [Español](readme-es_es.md) | German | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | [한국어](readme-ko_kr.md)
 
 [![GitHub Stars](https://img.shields.io/github/stars/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/forks)
@@ -21,6 +21,29 @@
 SillyTavern bietet eine einheitliche Benutzeroberfläche für viele LLM-APIs (KoboldAI/CPP, Horde, NovelAI, Ooba, Tabby, OpenAI, OpenRouter, Claude, Mistral und mehr), ein mobilfreundliches Layout, einen Visual-Novel-Modus, die Integration von Automatic1111 & ComfyUI API zur Bilderzeugung, TTS, WorldInfo (Lorebooks), anpassbare UI, automatische Übersetzung, mehr Eingabeaufforderungsoptionen, als du jemals wolltest oder brauchst, und unendliches Wachstumspotenzial durch Drittanbietererweiterungen.
 
 Wir haben eine [Dokumentationswebsite](https://docs.sillytavern.app/), um die meisten deiner Fragen zu beantworten und dir den Einstieg zu erleichtern.
+
+## Neuerungen in diesem Fork (SillyTavernPlus)
+
+Dieser Fork ergänzt ein Modul zur **Kontoverknüpfung und erweiterten Import-Integration** für **Chub.ai** und **BotBooru**:
+
+### 1. Verknüpfung externer Konten (Chub.ai & BotBooru)
+* Neuer Bereich **External Accounts** unter **User Settings → Account** (Anleitung: [EXTERNAL_ACCOUNTS.md](../EXTERNAL_ACCOUNTS.md)).
+* **Zwei Anmeldearten:** Login mit Benutzername/E-Mail & Passwort (optional mit serverseitiger Speicherung für **1-Klick-Erneuerung** über **Renew Token**) sowie **Direct Token** (empfohlen für Google/GitHub/Apple-OAuth bei Chub.ai oder Bearer-JWT bei BotBooru, inklusive **1-Klick-Bookmarklet** und Konsolenbefehl).
+* Statusverwaltung (`Connected`, `Session expired`, `Not linked`) mit **Verify**, **Renew Token**, **Edit** und **Unlink** über `/api/accounts/external/*` sowie automatische Token-Nutzung beim URL/UUID-Import.
+
+### 2. Favoriten-Import & automatische Lorebooks
+* Ansichten **Chub.ai Favorites** und **BotBooru Favorites** mit sicherem HTTPS-Thumbnail-Proxy, Suche, Paginierung (**Load more**) und **1-Klick-Kartenimport**.
+* Unterstützung für **BotBooru-URL-Import** und automatischen Import eingebetteter `character_book`-Daten bzw. `related_lorebooks` in World Info.
+
+### 3. Import von Chub.ai-Chats (Einzel- und Gruppenchats)
+* Ansicht **Chub.ai Chats** mit Cursor-Paginierung, Filterung nach Titel oder Charakternamen sowie Bibliotheks-Abgleich.
+* Konvertierung von Chub-v2-Chats nach SillyTavern-`.jsonl` inklusive **Swipes** und Metadaten; intelligenter Abgleich über `chub.id`, `full_path` oder Namen bzw. automatischer Kartendownload (inkl. Erhalt von `extensions.chub.id` und `full_path`).
+* **Vollständiger Gruppenchat-Import:** erkennt Mehr-Charakter-Chats auf Chub, importiert **alle** beteiligten Charaktere, erstellt automatisch eine SillyTavern-Gruppe (`/api/groups/create` + `/api/chats/group/save`) und ordnet jede Bot-Nachricht dem passenden Charakter zu (`name`, `original_avatar`, `force_avatar`, `gen_id`).
+
+### Konfiguration & wichtige Hinweise
+* **Mehrbenutzer-Modus (`config.yaml`):** funktioniert sowohl im Einzelbenutzermodus (`enableUserAccounts: false`, `default-user`) als auch im Mehrbenutzermodus (`enableUserAccounts: true` – in `config.yaml` setzen und Server neu starten, um getrennte Benutzerkonten zu aktivieren).
+* **Sicherheit & OAuth:** OAuth-Konten bei Chub.ai müssen **Direct Token** nutzen; Tokens und Zugangsdaten liegen ausschließlich in `secrets.json` auf dem Server (nicht über HTTP abrufbar), Status-Metadaten in `external-accounts.json`.
+* **Gelöschte Charaktere & Tests:** nicht mehr auf Chub verfügbare Charaktere werden lokal abgeglichen oder behalten in Gruppenchats ihren Namen mit Standard-Avatar; Unit-Tests befinden sich in [tests/external-accounts.test.js](../tests/external-accounts.test.js) (`npm --prefix tests install`).
 
 ## Was ist SillyTavern?
 
