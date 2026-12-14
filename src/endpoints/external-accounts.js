@@ -1033,6 +1033,56 @@ function normalizeChubChatCharacterEntry(rawChar, fallbackId = '', { characterDe
 }
 
 /**
+ * Collects explicit persona/user IDs declared anywhere on a Chub chat object (top-level, config, meta, personas).
+ * Never includes `primaryCharId`.
+ * @param {any} chat Raw Chub chat object
+ * @returns {Set<string>} Set of non-bot persona IDs
+ */
+function collectChubNonBotIds(chat) {
+    const primaryCharId = chat?.character_id != null ? String(chat.character_id).trim() : '';
+    /** @type {Set<string>} */
+    const ids = new Set();
+
+    const addId = (val) => {
+        if (val == null) {
+            return;
+        }
+        const idStr = String(val).trim();
+        if (idStr && idStr !== primaryCharId) {
+            ids.add(idStr);
+        }
+    };
+
+    for (const container of [chat, chat?.config, chat?.meta]) {
+        if (!container || typeof container !== 'object') {
+            continue;
+        }
+        addId(container.persona_id);
+        addId(container.user_persona_id);
+        addId(container.persona?.id);
+        if (typeof container.persona === 'number' || typeof container.persona === 'string') {
+            addId(container.persona);
+        }
+    }
+
+    if (Array.isArray(chat?.personas)) {
+        for (const p of chat.personas) {
+            if (p && typeof p === 'object') {
+                addId(p.id ?? p.persona_id);
+            } else {
+                addId(p);
+            }
+        }
+    } else if (chat?.personas && typeof chat.personas === 'object') {
+        for (const [key, p] of Object.entries(chat.personas)) {
+            addId(p && typeof p === 'object' ? (p.id ?? key) : key);
+        }
+    }
+
+    return ids;
+}
+
+/**
  * Checks whether a Chub character map entry represents a non-bot participant (user, persona, or system)
  * rather than an actual character card.
  * @param {any} rawChar Raw Chub character object
@@ -1040,9 +1090,10 @@ function normalizeChubChatCharacterEntry(rawChar, fallbackId = '', { characterDe
  * @param {any} chat Parent Chub chat object
  * @param {Set<string>} userSpeakerIds Speaker IDs seen on non-bot (user) messages
  * @param {Set<string>} botSpeakerIds Speaker IDs seen on bot messages
+ * @param {Set<string>} nonBotIds Persona/user IDs declared on chat metadata/config
  * @returns {boolean} True if this entry is a user/persona placeholder and should be excluded from character cards
  */
-function isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds) {
+function isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds, nonBotIds = collectChubNonBotIds(chat)) {
     const primaryCharId = chat?.character_id != null ? String(chat.character_id).trim() : '';
     const idStr = rawChar?.id != null ? String(rawChar.id).trim() : String(key || '').trim();
     const keyLower = String(key || '').trim().toLowerCase();
@@ -1093,12 +1144,8 @@ function isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerI
         return true;
     }
 
-    const personaId = chat?.persona_id != null
-        ? String(chat.persona_id).trim()
-        : (chat?.persona?.id != null ? String(chat.persona.id).trim() : '');
-    const userPersonaId = chat?.user_persona_id != null ? String(chat.user_persona_id).trim() : '';
     const chatUserId = chat?.user_id != null ? String(chat.user_id).trim() : '';
-    if (idStr && idStr !== primaryCharId && ((personaId && idStr === personaId) || (userPersonaId && idStr === userPersonaId))) {
+    if (idStr && nonBotIds.has(idStr)) {
         return true;
     }
     if (idStr && idStr !== primaryCharId && chatUserId && idStr === chatUserId && !fullPath) {
@@ -1125,10 +1172,7 @@ export function extractChubChatCharacters(chat, messages = []) {
     }
 
     const primaryCharId = chat.character_id != null ? String(chat.character_id).trim() : '';
-    const personaId = chat.persona_id != null
-        ? String(chat.persona_id).trim()
-        : (chat.persona?.id != null ? String(chat.persona.id).trim() : '');
-    const userPersonaId = chat.user_persona_id != null ? String(chat.user_persona_id).trim() : '';
+    const nonBotIds = collectChubNonBotIds(chat);
 
     /** @type {Set<string>} */
     const userSpeakerIds = new Set();
@@ -1175,7 +1219,7 @@ export function extractChubChatCharacters(chat, messages = []) {
     };
 
     for (const [key, rawChar] of toChubCharacterEntries(chat.characters)) {
-        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds)) {
+        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds, nonBotIds)) {
             continue;
         }
         const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: false });
@@ -1183,7 +1227,7 @@ export function extractChubChatCharacters(chat, messages = []) {
     }
 
     for (const [key, rawChar] of toChubCharacterEntries(chat.removed_characters)) {
-        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds)) {
+        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds, nonBotIds)) {
             continue;
         }
         const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: true });
@@ -1197,7 +1241,7 @@ export function extractChubChatCharacters(chat, messages = []) {
             if (
                 !idStr
                 || (Number.isFinite(numId) && numId <= 0)
-                || (idStr !== primaryCharId && ((personaId && idStr === personaId) || (userPersonaId && idStr === userPersonaId)))
+                || nonBotIds.has(idStr)
                 || (idStr !== primaryCharId && userSpeakerIds.has(idStr) && !botSpeakerIds.has(idStr))
                 || byKey.has(`id:${idStr}`)
             ) {
@@ -1470,6 +1514,194 @@ export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You
 }
 
 /**
+ * Fetches Chub character metadata by numeric ID using an in-memory request cache.
+ * @param {string} characterId Chub character ID
+ * @param {Record<string, string>} headers Chub auth headers
+ * @param {Map<string, Promise<any>>} cache Shared per-request lookup cache
+ * @param {number} [timeoutMs=8000] Request timeout
+ * @param {typeof fetchWithTimeout} [fetchFn=fetchWithTimeout] Fetch function
+ * @returns {Promise<{ status: number, node: any | null }>}
+ */
+async function lookupChubCharacterCached(characterId, headers, cache, timeoutMs = 8000, fetchFn = fetchWithTimeout) {
+    const key = String(characterId || '').trim();
+    if (!key) {
+        return { status: 400, node: null };
+    }
+    if (!cache.has(key)) {
+        cache.set(key, (async () => {
+            try {
+                const charResp = await fetchFn(
+                    `https://gateway.chub.ai/api/characters/${encodeURIComponent(key)}`,
+                    { method: 'GET', headers },
+                    timeoutMs,
+                );
+                if (!charResp.ok) {
+                    return { status: charResp.status, node: null };
+                }
+                const { json: charJson } = await parseJsonSafe(charResp);
+                return { status: charResp.status, node: charJson?.node || null };
+            } catch (error) {
+                console.warn(`Failed to look up Chub character ${key}:`, error);
+                return { status: 0, node: null };
+            }
+        })());
+    }
+    return cache.get(key);
+}
+
+/**
+ * Enriches a Chub chat object by resolving missing character metadata and pruning non-bot persona IDs.
+ * @param {any} rawChat Raw Chub chat object
+ * @param {Record<string, string>} headers Chub auth headers
+ * @param {object} [options] Enrichment options
+ * @param {any[]} [options.messages=[]] Optional chat messages (used to distinguish bot speakers vs personas)
+ * @param {Map<string, Promise<any>>} [options.characterCache] Optional shared character lookup cache
+ * @param {boolean} [options.allowV2Fallback=false] Whether to inspect /v2/{chatId} if secondary IDs 404 on /characters/
+ * @param {typeof fetchWithTimeout} [options.fetchFn=fetchWithTimeout] Optional fetch implementation
+ * @returns {Promise<any>} Enriched chat object
+ */
+export async function enrichChubChatObject(rawChat, headers, { messages = [], characterCache = new Map(), allowV2Fallback = false, fetchFn = fetchWithTimeout } = {}) {
+    if (!rawChat || typeof rawChat !== 'object') {
+        return rawChat;
+    }
+
+    let workingChat = rawChat;
+    let workingMessages = messages;
+    const primaryCharId = workingChat.character_id != null ? String(workingChat.character_id).trim() : '';
+
+    const initialChars = extractChubChatCharacters(workingChat, workingMessages);
+    const charsNeedingLookup = initialChars.filter(
+        char => !char.characterDeleted && char.characterId && (!char.characterFullPath || char.characterName === 'Character' || !char.imageUrl),
+    );
+
+    if (charsNeedingLookup.length === 0) {
+        return workingChat;
+    }
+
+    const activeMap = Object.fromEntries(toChubCharacterEntries(workingChat.characters));
+    const removedMap = Object.fromEntries(toChubCharacterEntries(workingChat.removed_characters));
+    const excludedIds = new Set();
+    let hasUnresolvedSecondary404 = false;
+
+    await Promise.all(charsNeedingLookup.map(async (char) => {
+        const { status, node } = await lookupChubCharacterCached(char.characterId, headers, characterCache, 8000, fetchFn);
+        if (status === 404 || status === 410) {
+            if (char.characterId !== primaryCharId && !removedMap[char.characterId]) {
+                hasUnresolvedSecondary404 = true;
+            }
+            return;
+        }
+
+        if (!node) {
+            return;
+        }
+
+        const resolvedPath = String(node.fullPath || '').trim();
+        const nodeSpace = String(node.projectSpace || '').trim().toLowerCase();
+        if (nodeSpace === 'personas' || resolvedPath.toLowerCase().startsWith('personas/') || node.is_persona === true) {
+            excludedIds.add(char.characterId);
+            delete activeMap[char.characterId];
+            delete removedMap[char.characterId];
+            return;
+        }
+
+        const existing = activeMap[char.characterId] || {};
+        activeMap[char.characterId] = {
+            ...existing,
+            id: existing.id ?? node.id ?? char.characterId,
+            name: existing.name || node.name || char.characterName,
+            full_path: existing.full_path || existing.fullPath || resolvedPath,
+            avatar_url: existing.avatar_url || existing.avatar || node.avatar_url || node.max_res_url || '',
+        };
+    }));
+
+    // In chat list mode (no messages loaded yet), if a secondary ID returned 404 on /api/characters/{id},
+    // inspect /v2/{chatId} so Chub user personas aren't miscounted as group characters.
+    if (allowV2Fallback && hasUnresolvedSecondary404 && workingMessages.length === 0 && workingChat.id != null) {
+        try {
+            const v2Url = `https://gateway.chub.ai/api/core/chats/v2/${encodeURIComponent(String(workingChat.id))}?include_messages=true&include_config=true&include_meta=true`;
+            const v2Resp = await fetchFn(v2Url, { method: 'GET', headers }, 8000);
+            if (v2Resp.ok) {
+                const { json: v2Json } = await parseJsonSafe(v2Resp);
+                if (v2Json?.chat && typeof v2Json.chat === 'object') {
+                    workingChat = {
+                        ...workingChat,
+                        ...v2Json.chat,
+                        characters: {
+                            ...Object.fromEntries(toChubCharacterEntries(v2Json.chat.characters)),
+                            ...activeMap,
+                        },
+                        removed_characters: {
+                            ...Object.fromEntries(toChubCharacterEntries(v2Json.chat.removed_characters)),
+                            ...removedMap,
+                        },
+                    };
+                    if (v2Json.chatMessages && typeof v2Json.chatMessages === 'object') {
+                        workingMessages = Object.values(v2Json.chatMessages).filter(m => m && typeof m === 'object' && m.is_main);
+                    }
+                }
+            }
+        } catch (error) {
+            console.warn(`Failed to inspect Chub v2 metadata for chat ${workingChat.id}:`, error);
+        }
+    }
+
+    const botSpeakerIds = new Set(
+        workingMessages
+            .filter(m => m && typeof m === 'object' && m.is_bot && m.speaker_id != null)
+            .map(m => String(m.speaker_id).trim()),
+    );
+    const v2ActiveMap = Object.fromEntries(toChubCharacterEntries(workingChat.characters));
+    const v2RemovedMap = Object.fromEntries(toChubCharacterEntries(workingChat.removed_characters));
+
+    for (const id of excludedIds) {
+        delete v2ActiveMap[id];
+        delete v2RemovedMap[id];
+    }
+
+    for (const char of charsNeedingLookup) {
+        if (excludedIds.has(char.characterId)) {
+            continue;
+        }
+        const cached = await lookupChubCharacterCached(char.characterId, headers, characterCache, 8000, fetchFn);
+        if (cached.status === 404 || cached.status === 410) {
+            const wasRemoved = Boolean(v2RemovedMap[char.characterId]);
+            const spokeAsBot = botSpeakerIds.has(char.characterId);
+            if (char.characterId === primaryCharId || wasRemoved || spokeAsBot) {
+                const existing = v2ActiveMap[char.characterId] || v2RemovedMap[char.characterId] || { id: char.characterId, name: char.characterName };
+                delete v2ActiveMap[char.characterId];
+                v2RemovedMap[char.characterId] = { ...existing, is_deleted: true };
+            } else {
+                // Non-primary ID that 404s on /api/characters/, isn't in removed_characters, and never spoke as bot -> persona/user slot
+                excludedIds.add(char.characterId);
+                delete v2ActiveMap[char.characterId];
+            }
+        } else if (cached.node) {
+            const resolvedPath = String(cached.node.fullPath || '').trim();
+            const existing = v2ActiveMap[char.characterId] || {};
+            v2ActiveMap[char.characterId] = {
+                ...existing,
+                id: existing.id ?? cached.node.id ?? char.characterId,
+                name: existing.name || cached.node.name || char.characterName,
+                full_path: existing.full_path || existing.fullPath || resolvedPath,
+                avatar_url: existing.avatar_url || existing.avatar || cached.node.avatar_url || cached.node.max_res_url || '',
+            };
+        }
+    }
+
+    const filteredCharIds = Array.isArray(workingChat.character_ids)
+        ? workingChat.character_ids.filter(id => !excludedIds.has(String(id).trim()))
+        : workingChat.character_ids;
+
+    return {
+        ...workingChat,
+        characters: v2ActiveMap,
+        removed_characters: v2RemovedMap,
+        ...(Array.isArray(filteredCharIds) ? { character_ids: filteredCharIds } : {}),
+    };
+}
+
+/**
  * Fetches the authenticated user's chats from Chub.ai.
  * @param {string} token Chub session token
  * @param {{ cursor?: string | null, limit?: number }} [options] Pagination options
@@ -1487,14 +1719,16 @@ async function fetchChubChats(token, { cursor = null, limit = 20 } = {}) {
         params.set('cursor', String(cursor));
     }
 
+    const headers = {
+        'Accept': 'application/json',
+        'User-Agent': USER_AGENT,
+        'samwise': token,
+        'CH-API-KEY': token,
+    };
+
     const response = await fetchWithTimeout(`https://ro.chub.ai/api/core/chats?${params.toString()}`, {
         method: 'GET',
-        headers: {
-            'Accept': 'application/json',
-            'User-Agent': USER_AGENT,
-            'samwise': token,
-            'CH-API-KEY': token,
-        },
+        headers,
     });
 
     const { json, text } = await parseJsonSafe(response);
@@ -1503,7 +1737,11 @@ async function fetchChubChats(token, { cursor = null, limit = 20 } = {}) {
     }
 
     const rawChats = Array.isArray(json?.chats) ? json.chats : [];
-    const items = rawChats.map(normalizeChubChatItem).filter(Boolean);
+    const characterCache = new Map();
+    const enrichedChats = await Promise.all(
+        rawChats.map(chat => enrichChubChatObject(chat, headers, { characterCache, allowV2Fallback: true })),
+    );
+    const items = enrichedChats.map(normalizeChubChatItem).filter(Boolean);
     const nextCursor = json?.cursor != null && json.cursor !== '' ? String(json.cursor) : null;
     const hasMore = Boolean(nextCursor && rawChats.length >= limit);
 
@@ -1558,61 +1796,8 @@ async function fetchChubChatExport(token, chatId, { userName = 'You' } = {}) {
         }
     }
 
-    let enrichedChat = json?.chat;
-    if (enrichedChat && typeof enrichedChat === 'object') {
-        const mainMessages = Object.values(chatMessages).filter(msg => msg && typeof msg === 'object' && msg.is_main);
-        const discoveredChars = extractChubChatCharacters(enrichedChat, mainMessages);
-        const charsNeedingLookup = discoveredChars.filter(
-            char => !char.characterDeleted && char.characterId && !char.characterFullPath,
-        );
-
-        if (charsNeedingLookup.length > 0) {
-            const activeMap = Object.fromEntries(toChubCharacterEntries(enrichedChat.characters));
-            const removedMap = Object.fromEntries(toChubCharacterEntries(enrichedChat.removed_characters));
-
-            await Promise.all(charsNeedingLookup.map(async (char) => {
-                try {
-                    const charResp = await fetchWithTimeout(
-                        `https://gateway.chub.ai/api/characters/${encodeURIComponent(char.characterId)}`,
-                        { method: 'GET', headers },
-                    );
-                    if (charResp.status === 404 || charResp.status === 410) {
-                        const existing = activeMap[char.characterId] || removedMap[char.characterId] || { id: char.characterId, name: char.characterName };
-                        delete activeMap[char.characterId];
-                        removedMap[char.characterId] = { ...existing, is_deleted: true };
-                        return;
-                    }
-                    const { json: charJson } = await parseJsonSafe(charResp);
-                    const node = charJson?.node;
-                    const resolvedPath = String(node?.fullPath || '').trim();
-                    const nodeSpace = String(node?.projectSpace || '').trim().toLowerCase();
-                    if (charResp.ok && node && (nodeSpace === 'personas' || resolvedPath.toLowerCase().startsWith('personas/'))) {
-                        delete activeMap[char.characterId];
-                        delete removedMap[char.characterId];
-                        return;
-                    }
-                    if (charResp.ok && node && resolvedPath) {
-                        const existing = activeMap[char.characterId] || {};
-                        activeMap[char.characterId] = {
-                            ...existing,
-                            id: existing.id ?? node.id ?? char.characterId,
-                            name: existing.name || node.name || char.characterName,
-                            full_path: resolvedPath,
-                            avatar_url: existing.avatar_url || existing.avatar || node.avatar_url || node.max_res_url || '',
-                        };
-                    }
-                } catch (error) {
-                    console.warn(`Failed to look up Chub character ${char.characterId}:`, error);
-                }
-            }));
-
-            enrichedChat = {
-                ...enrichedChat,
-                characters: activeMap,
-                removed_characters: removedMap,
-            };
-        }
-    }
+    const mainMessages = Object.values(chatMessages).filter(msg => msg && typeof msg === 'object' && msg.is_main);
+    const enrichedChat = await enrichChubChatObject(json?.chat, headers, { messages: mainMessages });
 
     return buildSillyTavernJsonlFromChubChat(
         { ...json, chat: enrichedChat, chatMessages },
