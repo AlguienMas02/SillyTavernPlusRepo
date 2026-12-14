@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[English](readme.md) | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | 한국어
+[English](readme.md) | [Español](readme-es_es.md) | [German](readme-de_de.md) | [中文](readme-zh_cn.md) | [繁體中文](readme-zh_tw.md) | [日本語](readme-ja_jp.md) | [Русский](readme-ru_ru.md) | 한국어
 
 [![GitHub Stars](https://img.shields.io/github/stars/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/SillyTavern/SillyTavern.svg)](https://github.com/SillyTavern/SillyTavern/forks)
@@ -21,6 +21,29 @@
 SillyTavern은 많은 LLM API(KoboldAI/CPP, Horde, NovelAI, Ooba, Tabby, OpenAI, OpenRouter, Claude, Mistral 등)에 대한 단일 통합 인터페이스, 모바일 친화적 레이아웃, 비주얼 노벨 모드, Automatic1111 & ComfyUI API 이미지 생성 통합, TTS, 월드 인포 (로어북), 커스텀 가능한 UI, 자동 번역, 필요 이상의 프롬프트 옵션, 그리고 서드파티 확장을 통한 무궁무진한 성장 가능성을 제공합니다.
 
 또한, 자주 묻는 질문에 대한 답변과, 시작하는 데 도움을 주기 위한 [문서 웹사이트](https://docs.sillytavern.app/)가 있습니다.
+
+## 이 포크에 추가된 기능 (SillyTavernPlus)
+
+이 포크는 **Chub.ai** 및 **BotBooru**를 위한 **외부 계정 연동 및 고급 가져오기 모듈**을 추가합니다:
+
+### 1. 외부 계정 연동 (Chub.ai & BotBooru)
+* **User Settings → Account** 내 **External Accounts** 섹션 추가 (자세한 가이드: [EXTERNAL_ACCOUNTS.md](../EXTERNAL_ACCOUNTS.md)).
+* **두 가지 인증 방식:** 아이디/이메일 & 비밀번호 로그인(서버 저장 시 **원클릭 토큰 갱신** `Renew Token` 지원) 및 **Direct Token**(Chub.ai의 Google/GitHub/Apple OAuth 또는 BotBooru Bearer JWT용, **원클릭 북마클릿** 및 DevTools 콘솔 스니펫 포함).
+* 상태 관리(`Connected`, `Session expired`, `Not linked`), **Verify**, **Renew Token**, **Edit**, **Unlink**(`/api/accounts/external/*`) 및 URL/UUID 가져오기 시 인증 헤더 자동 적용.
+
+### 2. 즐겨찾기 탐색 및 로어북 자동 가져오기
+* **Chub.ai Favorites** 및 **BotBooru Favorites** 패널에서 안전한 HTTPS 썸네일 프록시, 검색 필터, 페이지네이션(**Load more**), **원클릭 카드 가져오기** 지원.
+* **BotBooru URL 가져오기** 지원 및 카드에 포함된 `character_book` 또는 Chub `related_lorebooks`를 World Info로 자동 가져와 캐릭터에 연결.
+
+### 3. Chub.ai 채팅 가져오기 (개인 및 그룹 채팅)
+* **Chub.ai Chats** 패널에서 커서 기반 페이지네이션, 제목·모든 참여 캐릭터 이름 검색, 메시지 수 및 로컬 라이브러리 일치 배지 표시.
+* Chub v2 채팅을 **스와이프(swipes)** 및 메타데이터를 보존해 SillyTavern `.jsonl`로 변환하며, `chub.id` / `full_path` / 이름으로 매칭하거나 누락된 카드를 자동 다운로드(`extensions.chub.id` 및 `full_path` 유지).
+* **그룹 채팅(다중 캐릭터) 완벽 지원:** 다중 캐릭터 채팅을 자동 감지해 **모든** 참여 캐릭터를 가져오고 SillyTavern 그룹(`/api/groups/create` + `/api/chats/group/save`)을 생성한 뒤, 각 봇 메시지를 해당 캐릭터(`name`, `original_avatar`, `force_avatar`, `gen_id`)에 정확히 할당합니다.
+
+### 설정 및 참고 사항
+* **다중 사용자 설정(`config.yaml`):** 단일 사용자 모드(`enableUserAccounts: false`, `default-user`)와 다중 사용자 모드(`enableUserAccounts: true`) **모두**에서 동작합니다. 사용자별 계정/토큰 분리가 필요하면 `config.yaml`에서 `enableUserAccounts: true`로 설정한 뒤 서버를 재시작하세요.
+* **보안 및 OAuth:** Chub.ai OAuth 계정은 **Direct Token**을 사용해야 합니다. 토큰과 자격 증명은 서버의 `secrets.json`에만 저장되며(HTTP로 반환되지 않음) 비민감 메타데이터는 `external-accounts.json`에 저장됩니다.
+* **삭제된 캐릭터 및 테스트:** Chub에서 삭제된 캐릭터는 로컬 카드와 매칭하거나 그룹 채팅에서 원래 이름과 기본 아바타를 유지합니다. 단위 테스트는 [tests/external-accounts.test.js](../tests/external-accounts.test.js)에 있습니다(실행 전 `npm --prefix tests install`).
 
 ## SillyTavern이 무엇인가요?
 
