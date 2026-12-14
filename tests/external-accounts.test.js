@@ -473,6 +473,91 @@ describe('Chub chat normalization and JSONL conversion', () => {
         expect(soloWithUserSpeakerOnly.characters.map(c => c.characterId)).toEqual(['77']);
     });
 
+    test('enrichChubChatObject resolves character names/avatars and excludes persona IDs via v2/node lookups', async () => {
+        const makeResp = (status, body) => ({
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => JSON.stringify(body),
+        });
+
+        const mockFetch = async (url) => {
+            if (url.includes('/api/characters/77777')) {
+                return makeResp(200, {
+                    node: {
+                        id: 77777,
+                        name: 'Pomni',
+                        fullPath: 'author/pomni',
+                        avatar_url: 'https://avatars.charhub.io/avatars/author/pomni/avatar.webp',
+                        projectSpace: 'characters',
+                    },
+                });
+            }
+            if (url.includes('/api/characters/88888')) {
+                return makeResp(404, { error: 'Not found' });
+            }
+            if (url.includes('/api/characters/99999')) {
+                return makeResp(200, {
+                    node: {
+                        id: 99999,
+                        name: 'User Persona',
+                        fullPath: 'personas/user/my-persona',
+                        projectSpace: 'personas',
+                    },
+                });
+            }
+            if (url.includes('/api/core/chats/v2/1001')) {
+                return makeResp(200, {
+                    chat: {
+                        id: 1001,
+                        name: 'Pomni',
+                        character_id: 77777,
+                        config: { persona_id: 88888 },
+                    },
+                    chatMessages: {
+                        '1': { id: 1, is_bot: true, is_main: true, speaker_id: 77777, message: 'Hello!' },
+                    },
+                });
+            }
+            return makeResp(404, {});
+        };
+
+        const rawSoloWith404Persona = {
+            id: 1001,
+            name: 'Pomni',
+            character_id: 77777,
+            character_ids: [77777, 88888],
+            chat_count: 31,
+        };
+        const enriched1 = await externalAccounts.enrichChubChatObject(
+            rawSoloWith404Persona,
+            {},
+            { allowV2Fallback: true, fetchFn: mockFetch },
+        );
+        const item1 = externalAccounts.normalizeChubChatItem(enriched1);
+        expect(item1.isGroup).toBe(false);
+        expect(item1.characterName).toBe('Pomni');
+        expect(item1.characterFullPath).toBe('author/pomni');
+        expect(item1.imageUrl).toBe('https://avatars.charhub.io/avatars/author/pomni/avatar.webp');
+        expect(item1.characters).toHaveLength(1);
+
+        const rawSoloWithPersonaNode = {
+            id: 1002,
+            name: 'Pomni 2',
+            character_id: 77777,
+            character_ids: [77777, 99999],
+            chat_count: 5,
+        };
+        const enriched2 = await externalAccounts.enrichChubChatObject(
+            rawSoloWithPersonaNode,
+            {},
+            { allowV2Fallback: true, fetchFn: mockFetch },
+        );
+        const item2 = externalAccounts.normalizeChubChatItem(enriched2);
+        expect(item2.isGroup).toBe(false);
+        expect(item2.characters).toHaveLength(1);
+        expect(item2.characters[0].characterName).toBe('Pomni');
+    });
+
     test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
         const uploadsDir = path.join(tempDir, 'uploads');
         fs.mkdirSync(uploadsDir, { recursive: true });
