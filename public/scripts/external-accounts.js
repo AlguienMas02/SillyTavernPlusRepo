@@ -1,9 +1,12 @@
-import { characters, getCharacters, getRequestHeaders, importCharacterChat, name1, this_chid } from '../script.js';
+import { characters, default_avatar, getCharacters, getRequestHeaders, getThumbnailUrl, importCharacterChat, name1, this_chid } from '../script.js';
+import { DEFAULT_AUTO_MODE_DELAY, group_activation_strategy, group_generation_mode, groups } from './group-chats.js';
 import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
+import { compressRequest } from './request-compression.js';
+import { humanizedDateTime } from './RossAscends-mods.js';
 import { readSecretState } from './secrets.js';
 import { renderTemplateAsync } from './templates.js';
-import { copyText, importFromExternalUrl } from './utils.js';
+import { copyText, getUniqueName, importFromExternalUrl, uuidv4 } from './utils.js';
 
 const EXTERNAL_ACCOUNTS_API = '/api/accounts/external';
 
@@ -227,13 +230,148 @@ export function findLocalCharacterForChubChat(localCharacters, { characterId = '
     }
 
     if (normalizedName) {
-        const byName = list.filter(char => String(char?.name || '').trim().toLowerCase() === normalizedName);
+        const byName = list.filter(char => {
+            if (String(char?.name || '').trim().toLowerCase() !== normalizedName) {
+                return false;
+            }
+            const charChubId = char?.data?.extensions?.chub?.id;
+            const charFullPath = char?.data?.extensions?.chub?.full_path;
+            if (normalizedId && charChubId != null && String(charChubId).trim() !== normalizedId) {
+                return false;
+            }
+            if (normalizedPath && charFullPath && String(charFullPath).trim().toLowerCase() !== normalizedPath) {
+                return false;
+            }
+            return true;
+        });
         if (byName.length > 0) {
             return { matchType: 'name_candidate', character: byName[0], candidates: byName };
         }
     }
 
     return { matchType: 'none', character: null, candidates: [] };
+}
+
+/**
+ * Builds a canonical Chub character URL for importFromExternalUrl so character slugs are never misclassified.
+ * @param {string} target Full path (creator/slug) or URL
+ * @returns {string} Canonical Chub character URL
+ */
+function buildChubCharacterImportUrl(target) {
+    const trimmed = String(target || '').trim();
+    if (!trimmed) {
+        return '';
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+        return trimmed;
+    }
+    return `https://chub.ai/characters/${trimmed.replace(/^\/+/, '')}`;
+}
+
+/**
+ * Builds SillyTavern group chat header + messages from an exported Chub chat and resolved local characters.
+ * @param {any} exported Exported Chub chat payload
+ * @param {any[]} localCharacters SillyTavern characters array
+ * @param {Map<string, string>} resolvedAvatarByChubKey Map from Chub lookup key ('id:...', 'path:...', 'name:...', 'primary') to SillyTavern avatar filename
+ * @param {{ userName?: string, integrity?: string, genIdBase?: number }} [options] Formatting options
+ * @returns {{ chatHeader: object, groupMessages: object[] }}
+ */
+export function buildGroupChatPayloadFromChubExport(
+    exported,
+    localCharacters,
+    resolvedAvatarByChubKey,
+    { userName = 'You', integrity = uuidv4(), genIdBase = Date.now() } = {},
+) {
+    const charByAvatar = new Map(
+        (Array.isArray(localCharacters) ? localCharacters : [])
+            .filter(c => c?.avatar)
+            .map(c => [c.avatar, c]),
+    );
+
+    const resolveMessageCharacter = (msg) => {
+        const speakerId = msg?.speakerCharacterId != null ? String(msg.speakerCharacterId).trim() : '';
+        const speakerPath = String(msg?.speakerFullPath || '').trim().toLowerCase();
+        const speakerName = String(msg?.name || '').trim().toLowerCase();
+
+        const avatar = (speakerId && resolvedAvatarByChubKey.get(`id:${speakerId}`))
+            || (speakerPath && resolvedAvatarByChubKey.get(`path:${speakerPath}`))
+            || (speakerName && resolvedAvatarByChubKey.get(`name:${speakerName}`))
+            || (!speakerId && !speakerPath && (!speakerName || speakerName === 'character') ? resolvedAvatarByChubKey.get('primary') : null)
+            || null;
+
+        return avatar ? (charByAvatar.get(avatar) || null) : null;
+    };
+
+    const chatHeader = {
+        chat_metadata: {
+            ...(exported?.header?.chat_metadata && typeof exported.header.chat_metadata === 'object' ? exported.header.chat_metadata : {}),
+            integrity,
+            tainted: true,
+        },
+        user_name: 'unused',
+        character_name: 'unused',
+    };
+
+    const rawMessages = Array.isArray(exported?.messages) ? exported.messages : [];
+    const groupMessages = rawMessages.map((msg, index) => {
+        const isUser = Boolean(msg?.is_user);
+        const isSystem = Boolean(msg?.is_system);
+        const content = String(msg?.mes ?? '');
+        const swipes = Array.isArray(msg?.swipes) && msg.swipes.length > 0 ? msg.swipes : [content];
+        const swipeId = Number.isInteger(msg?.swipe_id) ? msg.swipe_id : 0;
+        const sendDate = msg?.send_date || new Date().toISOString();
+
+        if (isUser || isSystem) {
+            return {
+                name: isUser ? (msg?.name || userName) : (msg?.name || 'System'),
+                is_user: isUser,
+                is_system: isSystem,
+                send_date: sendDate,
+                mes: content,
+                swipes,
+                swipe_id: swipeId,
+                extra: { ...(msg?.extra && typeof msg.extra === 'object' ? msg.extra : {}) },
+            };
+        }
+
+        const resolvedChar = resolveMessageCharacter(msg);
+        if (resolvedChar) {
+            return {
+                name: resolvedChar.name,
+                is_user: false,
+                is_system: false,
+                send_date: sendDate,
+                mes: content,
+                swipes,
+                swipe_id: swipeId,
+                original_avatar: resolvedChar.avatar,
+                force_avatar: resolvedChar.avatar !== 'none'
+                    ? getThumbnailUrl('avatar', resolvedChar.avatar)
+                    : default_avatar,
+                extra: {
+                    ...(msg?.extra && typeof msg.extra === 'object' ? msg.extra : {}),
+                    gen_id: genIdBase + index,
+                },
+            };
+        }
+
+        return {
+            name: msg?.name || 'Character',
+            is_user: false,
+            is_system: false,
+            send_date: sendDate,
+            mes: content,
+            swipes,
+            swipe_id: swipeId,
+            force_avatar: default_avatar,
+            extra: {
+                ...(msg?.extra && typeof msg.extra === 'object' ? msg.extra : {}),
+                gen_id: genIdBase + index,
+            },
+        };
+    });
+
+    return { chatHeader, groupMessages };
 }
 
 /**
@@ -515,17 +653,17 @@ export async function initExternalAccountsSection(profileTemplate) {
         delete toolStateByKey[getToolKey(provider, 'chats')];
     };
 
-    const resolveTargetCharacterForChat = async (exported) => {
+    const resolveChubCharacterEntry = async (targetChar, { allowMissingDeleted = false } = {}) => {
         if (characters.length === 0) {
             await getCharacters();
         }
 
-        const match = findLocalCharacterForChubChat(characters, exported);
+        const match = findLocalCharacterForChubChat(characters, targetChar);
         if (match.matchType === 'exact_id' || match.matchType === 'exact_path') {
-            return { character: match.character, autoImportedCharacter: false };
+            return { avatar: match.character.avatar, autoImportedCharacter: false, deletedUnavailable: false };
         }
 
-        const canDownloadFromChub = Boolean(exported.characterFullPath && !exported.characterDeleted);
+        const canDownloadFromChub = Boolean(targetChar.characterFullPath && !targetChar.characterDeleted);
 
         if (match.matchType === 'name_candidate') {
             const candidate = match.character;
@@ -538,7 +676,7 @@ export async function initExternalAccountsSection(profileTemplate) {
                 });
                 const choice = await popup.show();
                 if (choice === POPUP_RESULT.AFFIRMATIVE) {
-                    return { character: candidate, autoImportedCharacter: false };
+                    return { avatar: candidate.avatar, autoImportedCharacter: false, deletedUnavailable: false };
                 }
                 if (choice !== POPUP_RESULT.CUSTOM1) {
                     return null;
@@ -551,31 +689,131 @@ export async function initExternalAccountsSection(profileTemplate) {
                 if (!confirmed) {
                     return null;
                 }
-                return { character: candidate, autoImportedCharacter: false };
+                return { avatar: candidate.avatar, autoImportedCharacter: false, deletedUnavailable: false };
             }
         }
 
         if (!canDownloadFromChub) {
-            throw new Error(t`Character "${exported.characterName}" is no longer available on Chub.ai and no matching local character was found.`);
+            if (allowMissingDeleted) {
+                return { avatar: null, autoImportedCharacter: false, deletedUnavailable: true };
+            }
+            throw new Error(t`Character "${targetChar.characterName}" is no longer available on Chub.ai and no matching local character was found.`);
         }
 
-        const charImportResult = await importFromExternalUrl(exported.characterFullPath, { autoImportLorebook: true });
+        const importUrl = buildChubCharacterImportUrl(targetChar.characterFullPath);
+        const charImportResult = await importFromExternalUrl(importUrl, { autoImportLorebook: true });
         if (!charImportResult?.ok || !charImportResult.avatarFileNames?.length) {
-            throw new Error(t`Failed to import character "${exported.characterName}" from Chub.ai.`);
+            throw new Error(t`Failed to import character "${targetChar.characterName}" from Chub.ai.`);
         }
 
         const importedAvatar = charImportResult.avatarFileNames[charImportResult.avatarFileNames.length - 1];
-        const importedChar = characters.find(c => c.avatar === importedAvatar) || null;
-        if (!importedChar) {
+        if (!characters.find(c => c.avatar === importedAvatar)) {
             await getCharacters();
         }
 
         const resolvedChar = characters.find(c => c.avatar === importedAvatar);
         if (!resolvedChar) {
-            throw new Error(t`Character "${exported.characterName}" was imported but could not be located in the character list.`);
+            throw new Error(t`Character "${targetChar.characterName}" was imported but could not be located in the character list.`);
         }
 
-        return { character: resolvedChar, autoImportedCharacter: true };
+        return { avatar: resolvedChar.avatar, autoImportedCharacter: true, deletedUnavailable: false };
+    };
+
+    const resolveTargetCharacterForChat = async (exported) => {
+        const resolved = await resolveChubCharacterEntry(exported, { allowMissingDeleted: false });
+        if (!resolved) {
+            return null;
+        }
+        const character = characters.find(c => c.avatar === resolved.avatar);
+        if (!character) {
+            throw new Error(t`Character "${exported.characterName}" could not be located in the character list.`);
+        }
+        return { character, autoImportedCharacter: resolved.autoImportedCharacter };
+    };
+
+    const resolveGroupCharactersForChat = async (exported) => {
+        const chatChars = Array.isArray(exported.characters) && exported.characters.length > 0
+            ? exported.characters
+            : [{
+                characterId: exported.characterId || '',
+                characterFullPath: exported.characterFullPath || '',
+                characterName: exported.characterName || 'Character',
+                characterDeleted: Boolean(exported.characterDeleted),
+                isPrimary: true,
+            }];
+
+        /** @type {string[]} */
+        const memberAvatars = [];
+        const memberAvatarSet = new Set();
+        /** @type {Map<string, string>} */
+        const resolvedAvatarByChubKey = new Map();
+        const unresolvedDeletedChars = [];
+        let autoImportedCount = 0;
+
+        for (const chubChar of chatChars) {
+            const idKey = chubChar.characterId ? `id:${String(chubChar.characterId).trim()}` : '';
+            const pathKey = chubChar.characterFullPath ? `path:${String(chubChar.characterFullPath).trim().toLowerCase()}` : '';
+            const nameKey = chubChar.characterName ? `name:${String(chubChar.characterName).trim().toLowerCase()}` : '';
+
+            // Reuse earlier resolution if the same Chub character appears more than once
+            const alreadyResolvedAvatar = (idKey && resolvedAvatarByChubKey.get(idKey))
+                || (pathKey && resolvedAvatarByChubKey.get(pathKey))
+                || null;
+
+            let resolution;
+            if (alreadyResolvedAvatar) {
+                resolution = { avatar: alreadyResolvedAvatar, autoImportedCharacter: false, deletedUnavailable: false };
+            } else {
+                resolution = await resolveChubCharacterEntry(chubChar, { allowMissingDeleted: true });
+                if (!resolution) {
+                    return null;
+                }
+            }
+
+            if (!resolution.avatar) {
+                if (resolution.deletedUnavailable) {
+                    unresolvedDeletedChars.push(chubChar);
+                }
+                continue;
+            }
+
+            if (resolution.autoImportedCharacter) {
+                autoImportedCount++;
+            }
+
+            if (!memberAvatarSet.has(resolution.avatar)) {
+                memberAvatarSet.add(resolution.avatar);
+                memberAvatars.push(resolution.avatar);
+            }
+
+            if (idKey) {
+                resolvedAvatarByChubKey.set(idKey, resolution.avatar);
+            }
+            if (pathKey) {
+                resolvedAvatarByChubKey.set(pathKey, resolution.avatar);
+            }
+            if (nameKey && !resolvedAvatarByChubKey.has(nameKey)) {
+                resolvedAvatarByChubKey.set(nameKey, resolution.avatar);
+            }
+            if (chubChar.isPrimary) {
+                resolvedAvatarByChubKey.set('primary', resolution.avatar);
+            }
+        }
+
+        if (memberAvatars.length === 0) {
+            throw new Error(t`No characters from this Chub.ai group chat are available to import or exist locally.`);
+        }
+
+        if (memberAvatars.some(avatar => !characters.find(c => c.avatar === avatar))) {
+            await getCharacters();
+        }
+
+        return {
+            memberAvatars,
+            resolvedAvatarByChubKey,
+            autoImportedCount,
+            unresolvedDeletedChars,
+        };
     };
 
     const handleImportFavorite = async (provider, item, state) => {
@@ -607,6 +845,94 @@ export async function initExternalAccountsSection(profileTemplate) {
         }
     };
 
+    const handleImportGroupChat = async (provider, item, state, exported, key) => {
+        const resolved = await resolveGroupCharactersForChat(exported);
+        if (!resolved) {
+            return;
+        }
+
+        const { memberAvatars, resolvedAvatarByChubKey, autoImportedCount, unresolvedDeletedChars } = resolved;
+        const memberNames = memberAvatars
+            .map(avatar => characters.find(c => c.avatar === avatar)?.name)
+            .filter(Boolean);
+        const rawGroupName = String(exported.title || item.title || memberNames.join(', ') || 'Chub Group').trim();
+        const groupName = getUniqueName(rawGroupName, candidate => groups.some(g => g.name === candidate));
+        const chatName = humanizedDateTime();
+
+        const groupCreateModel = {
+            name: groupName,
+            members: memberAvatars,
+            avatar_url: '',
+            allow_self_responses: false,
+            activation_strategy: group_activation_strategy.NATURAL,
+            generation_mode: group_generation_mode.SWAP,
+            disabled_members: [],
+            fav: false,
+            chat_id: chatName,
+            chats: [chatName],
+            auto_mode_delay: DEFAULT_AUTO_MODE_DELAY,
+        };
+
+        const createGroupResponse = await fetch('/api/groups/create', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify(groupCreateModel),
+        });
+        if (!createGroupResponse.ok) {
+            throw new Error(t`Failed to create group "${groupName}" in SillyTavern.`);
+        }
+        const createdGroup = await createGroupResponse.json();
+
+        const { chatHeader, groupMessages } = buildGroupChatPayloadFromChubExport(
+            exported,
+            characters,
+            resolvedAvatarByChubKey,
+            { userName: name1 || 'You' },
+        );
+
+        const saveChatRequest = await compressRequest({
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({
+                id: chatName,
+                chat: [chatHeader, ...groupMessages],
+                force: true,
+            }),
+        });
+        const saveChatResponse = await fetch('/api/chats/group/save', saveChatRequest);
+        if (!saveChatResponse.ok) {
+            await fetch('/api/groups/delete', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ id: createdGroup.id }),
+            }).catch(() => {});
+            throw new Error(t`Failed to save imported group chat into SillyTavern.`);
+        }
+
+        await getCharacters();
+        state.importedKeys.add(key);
+
+        if (unresolvedDeletedChars.length > 0) {
+            const missingNames = unresolvedDeletedChars.map(c => c.characterName).filter(Boolean).join(', ');
+            toastr.warning(
+                t`Some deleted Chub characters could not be imported (${missingNames}), but their messages were preserved.`,
+                t`Partial Group Import`,
+            );
+        }
+
+        if (autoImportedCount > 0) {
+            toastr.success(
+                t`Imported group chat "${groupName}" with ${memberAvatars.length} character(s) (${autoImportedCount} newly imported).`,
+                t`Group Chat Imported`,
+            );
+        } else {
+            toastr.success(
+                t`Imported group chat "${groupName}" with ${memberAvatars.length} existing character(s).`,
+                t`Group Chat Imported`,
+            );
+        }
+    };
+
     const handleImportChat = async (provider, item, state) => {
         const key = item.id;
         if (state.importingKeys.has(key)) {
@@ -618,6 +944,12 @@ export async function initExternalAccountsSection(profileTemplate) {
 
         try {
             const exported = await exportExternalAccountChat(provider, item.id, { userName: name1 || 'You' });
+            const isGroupChat = Boolean(exported.isGroup || (Array.isArray(exported.characters) && exported.characters.length > 1));
+            if (isGroupChat) {
+                await handleImportGroupChat(provider, item, state, exported, key);
+                return;
+            }
+
             const resolved = await resolveTargetCharacterForChat(exported);
             if (!resolved) {
                 return;
@@ -665,9 +997,10 @@ export async function initExternalAccountsSection(profileTemplate) {
 
     const buildToolItemElement = (provider, kind, item, state) => {
         const isChat = kind === 'chats';
+        const isGroupChat = Boolean(isChat && (item.isGroup || (Array.isArray(item.characters) && item.characters.length > 1)));
         const row = $('<div class="externalFavoriteItem flex-container alignItemsCenter"></div>');
         const thumbWrap = $('<div class="externalFavoriteThumbWrap"></div>');
-        const fallbackIcon = isChat ? 'fa-comments' : 'fa-user';
+        const fallbackIcon = isChat ? (isGroupChat ? 'fa-users' : 'fa-comments') : 'fa-user';
 
         if (item.imageUrl) {
             const img = $('<img class="externalFavoriteThumb" loading="lazy" alt="">');
@@ -688,22 +1021,51 @@ export async function initExternalAccountsSection(profileTemplate) {
 
         const metaEl = $('<div class="externalFavoriteMeta flex-container alignItemsCenter opacity75"></div>');
         if (isChat) {
-            if (item.characterName) {
+            if (isGroupChat && Array.isArray(item.characters) && item.characters.length > 0) {
+                const charNamesText = item.characters.map(c => c.characterName).filter(Boolean).join(', ');
+                if (charNamesText) {
+                    metaEl.append($('<span></span>').text(charNamesText));
+                }
+                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Group (${item.characters.length})`));
+            } else if (item.characterName) {
                 metaEl.append($('<span></span>').text(item.characterName));
             }
             if (item.messageCount != null) {
                 metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`${item.messageCount} msgs`));
             }
 
-            const localMatch = findLocalCharacterForChubChat(characters, item);
-            if (localMatch.matchType === 'exact_id' || localMatch.matchType === 'exact_path') {
-                metaEl.append($('<span class="externalFavoriteBadge is-local"></span>').text(t`Character in library`));
-            } else if (localMatch.matchType === 'name_candidate') {
-                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Name match found`));
-            } else if (item.characterDeleted) {
-                metaEl.append($('<span class="externalFavoriteBadge is-unavailable"></span>').text(t`Card unavailable`));
+            if (isGroupChat && Array.isArray(item.characters) && item.characters.length > 0) {
+                let exactCount = 0;
+                let unavailableCount = 0;
+                for (const char of item.characters) {
+                    const m = findLocalCharacterForChubChat(characters, char);
+                    if (m.matchType === 'exact_id' || m.matchType === 'exact_path') {
+                        exactCount++;
+                    } else if (m.matchType === 'none' && char.characterDeleted) {
+                        unavailableCount++;
+                    }
+                }
+                const total = item.characters.length;
+                if (exactCount === total) {
+                    metaEl.append($('<span class="externalFavoriteBadge is-local"></span>').text(t`All in library`));
+                } else if (unavailableCount > 0) {
+                    metaEl.append($('<span class="externalFavoriteBadge is-unavailable"></span>').text(t`Some cards unavailable`));
+                } else if (exactCount > 0) {
+                    metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`${exactCount}/${total} in library`));
+                } else {
+                    metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Will import ${total} cards`));
+                }
             } else {
-                metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Will import card`));
+                const localMatch = findLocalCharacterForChubChat(characters, item);
+                if (localMatch.matchType === 'exact_id' || localMatch.matchType === 'exact_path') {
+                    metaEl.append($('<span class="externalFavoriteBadge is-local"></span>').text(t`Character in library`));
+                } else if (localMatch.matchType === 'name_candidate') {
+                    metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Name match found`));
+                } else if (item.characterDeleted) {
+                    metaEl.append($('<span class="externalFavoriteBadge is-unavailable"></span>').text(t`Card unavailable`));
+                } else {
+                    metaEl.append($('<span class="externalFavoriteBadge"></span>').text(t`Will import card`));
+                }
             }
         } else {
             if (item.creator) {
@@ -804,8 +1166,11 @@ export async function initExternalAccountsSection(profileTemplate) {
 
         const filteredItems = query
             ? state.items.filter(item => {
+                const chatCharsText = Array.isArray(item.characters)
+                    ? item.characters.map(c => c.characterName || '').join(' ')
+                    : '';
                 const haystack = isChat
-                    ? `${item.title || ''} ${item.characterName || ''}`
+                    ? `${item.title || ''} ${item.characterName || ''} ${chatCharsText}`
                     : `${item.name || ''} ${item.creator || ''}`;
                 return haystack.toLowerCase().includes(query);
             })

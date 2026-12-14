@@ -989,6 +989,176 @@ async function fetchBotBooruFavorites(token, externalUserId, { page = 1, limit =
 }
 
 /**
+ * Normalizes a character collection from Chub chat metadata (object map or array) into [key, char] pairs.
+ * @param {any} collection Raw characters or removed_characters collection
+ * @returns {Array<[string, any]>} Key/character pairs
+ */
+function toChubCharacterEntries(collection) {
+    if (Array.isArray(collection)) {
+        return collection
+            .filter(entry => entry && typeof entry === 'object')
+            .map((entry, index) => [entry.id != null ? String(entry.id).trim() : String(index), entry]);
+    }
+    if (collection && typeof collection === 'object') {
+        return Object.entries(collection)
+            .filter(([, entry]) => entry && typeof entry === 'object')
+            .map(([key, entry]) => [String(key).trim(), entry]);
+    }
+    return [];
+}
+
+/**
+ * Normalizes a single Chub chat character descriptor.
+ * @param {any} rawChar Raw Chub character object
+ * @param {string} [fallbackId=''] Fallback character ID from map key
+ * @param {{ characterDeleted?: boolean, isPrimary?: boolean }} [flags] Status flags
+ * @returns {{ characterId: string, characterFullPath: string, characterName: string, imageUrl: string, characterDeleted: boolean, isPrimary: boolean }}
+ */
+function normalizeChubChatCharacterEntry(rawChar, fallbackId = '', { characterDeleted = false, isPrimary = false } = {}) {
+    const characterId = rawChar?.id != null
+        ? String(rawChar.id).trim()
+        : String(fallbackId || '').trim();
+    const characterFullPath = String(rawChar?.full_path || rawChar?.fullPath || '').trim();
+    const characterName = String(rawChar?.name || '').trim() || 'Character';
+    const imageUrl = String(rawChar?.avatar_url || rawChar?.avatar || rawChar?.max_res_url || '').trim();
+
+    return {
+        characterId,
+        characterFullPath,
+        characterName,
+        imageUrl,
+        characterDeleted: Boolean(characterDeleted || rawChar?.is_deleted || rawChar?.deleted),
+        isPrimary: Boolean(isPrimary),
+    };
+}
+
+/**
+ * Extracts all unique character descriptors participating in a Chub chat (active, removed, and message speakers).
+ * Places the primary character first.
+ * @param {any} chat Raw Chub chat object
+ * @param {any[]} [messages=[]] Optional list of chat messages to discover additional speaker IDs
+ * @returns {Array<{ characterId: string, characterFullPath: string, characterName: string, imageUrl: string, characterDeleted: boolean, isPrimary: boolean }>}
+ */
+export function extractChubChatCharacters(chat, messages = []) {
+    if (!chat || typeof chat !== 'object') {
+        return [];
+    }
+
+    const primaryCharId = chat.character_id != null ? String(chat.character_id).trim() : '';
+    /** @type {Map<string, ReturnType<typeof normalizeChubChatCharacterEntry>>} */
+    const byKey = new Map();
+
+    const addEntry = (entry) => {
+        const key = entry.characterId
+            ? `id:${entry.characterId}`
+            : (entry.characterFullPath ? `path:${entry.characterFullPath.toLowerCase()}` : `name:${entry.characterName.toLowerCase()}`);
+
+        const existing = byKey.get(key);
+        if (!existing) {
+            byKey.set(key, entry);
+            return;
+        }
+
+        // Prefer active over deleted and fill any missing metadata
+        byKey.set(key, {
+            characterId: existing.characterId || entry.characterId,
+            characterFullPath: existing.characterFullPath || entry.characterFullPath,
+            characterName: existing.characterName !== 'Character' ? existing.characterName : entry.characterName,
+            imageUrl: existing.imageUrl || entry.imageUrl,
+            characterDeleted: existing.characterDeleted && entry.characterDeleted,
+            isPrimary: existing.isPrimary || entry.isPrimary,
+        });
+    };
+
+    for (const [key, rawChar] of toChubCharacterEntries(chat.characters)) {
+        const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: false });
+        addEntry(entry);
+    }
+
+    for (const [key, rawChar] of toChubCharacterEntries(chat.removed_characters)) {
+        const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: true });
+        addEntry(entry);
+    }
+
+    if (Array.isArray(chat.character_ids)) {
+        for (const rawId of chat.character_ids) {
+            const idStr = rawId != null ? String(rawId).trim() : '';
+            if (!idStr || idStr === '-1' || idStr === '0' || byKey.has(`id:${idStr}`)) {
+                continue;
+            }
+            addEntry({
+                characterId: idStr,
+                characterFullPath: '',
+                characterName: 'Character',
+                imageUrl: '',
+                characterDeleted: false,
+                isPrimary: idStr === primaryCharId,
+            });
+        }
+    }
+
+    for (const msg of messages) {
+        if (!msg || typeof msg !== 'object' || !msg.is_bot) {
+            continue;
+        }
+        const speakerId = msg.speaker_id != null ? String(msg.speaker_id).trim() : '';
+        if (!speakerId || speakerId === '-1' || speakerId === '0' || byKey.has(`id:${speakerId}`)) {
+            continue;
+        }
+        addEntry({
+            characterId: speakerId,
+            characterFullPath: '',
+            characterName: String(msg.speaker_name || msg.name || '').trim() || 'Character',
+            imageUrl: '',
+            characterDeleted: false,
+            isPrimary: speakerId === primaryCharId,
+        });
+    }
+
+    if (primaryCharId && !byKey.has(`id:${primaryCharId}`)) {
+        addEntry({
+            characterId: primaryCharId,
+            characterFullPath: '',
+            characterName: String(chat.character_name || '').trim() || 'Character',
+            imageUrl: '',
+            characterDeleted: false,
+            isPrimary: true,
+        });
+    }
+
+    if (byKey.size === 0 && chat.character_name) {
+        addEntry({
+            characterId: '',
+            characterFullPath: '',
+            characterName: String(chat.character_name).trim() || 'Character',
+            imageUrl: '',
+            characterDeleted: false,
+            isPrimary: true,
+        });
+    }
+
+    const entries = Array.from(byKey.values());
+    if (entries.length === 0) {
+        return [];
+    }
+
+    let primaryIndex = primaryCharId ? entries.findIndex(e => e.characterId === primaryCharId) : -1;
+    if (primaryIndex < 0) {
+        primaryIndex = entries.findIndex(e => !e.characterDeleted);
+    }
+    if (primaryIndex < 0) {
+        primaryIndex = 0;
+    }
+
+    const ordered = [
+        { ...entries[primaryIndex], isPrimary: true },
+        ...entries.filter((_, idx) => idx !== primaryIndex).map(e => ({ ...e, isPrimary: false })),
+    ];
+
+    return ordered;
+}
+
+/**
  * Normalizes a Chub.ai chat list entry into a lightweight descriptor for the UI.
  * @param {any} chat Raw chat object from Chub /api/core/chats
  * @returns {object | null} Normalized chat descriptor or null if invalid
@@ -1003,33 +1173,37 @@ export function normalizeChubChatItem(chat) {
         return null;
     }
 
-    const primaryCharId = chat.character_id != null ? String(chat.character_id) : '';
-    const activeChar = (primaryCharId && chat.characters?.[primaryCharId])
-        || (chat.characters && Object.values(chat.characters)[0])
-        || null;
-    const removedChar = (primaryCharId && chat.removed_characters?.[primaryCharId])
-        || (chat.removed_characters && Object.values(chat.removed_characters)[0])
-        || null;
-    const charMeta = activeChar || removedChar || {};
+    const chatCharacters = extractChubChatCharacters(chat);
+    const primaryChar = chatCharacters[0] || {
+        characterId: chat.character_id != null ? String(chat.character_id).trim() : '',
+        characterFullPath: '',
+        characterName: String(chat.character_name || '').trim() || 'Character',
+        imageUrl: '',
+        characterDeleted: false,
+        isPrimary: true,
+    };
 
-    const characterName = String(charMeta.name || chat.character_name || '').trim() || 'Character';
-    const characterFullPath = String(charMeta.full_path || charMeta.fullPath || '').trim();
-    const imageUrl = String(charMeta.avatar_url || charMeta.avatar || charMeta.max_res_url || '').trim();
-    const title = String(chat.name || '').trim() || characterName;
+    const isGroup = Boolean(chat.is_group || chatCharacters.length > 1);
+    const fallbackTitle = isGroup
+        ? chatCharacters.map(c => c.characterName).filter(Boolean).join(', ') || primaryChar.characterName
+        : primaryChar.characterName;
+    const title = String(chat.name || '').trim() || fallbackTitle;
     const messageCount = Number.isFinite(Number(chat.chat_count)) ? Number(chat.chat_count) : null;
 
     return {
         id,
         provider: EXTERNAL_PROVIDERS.CHUB,
         title,
-        characterId: primaryCharId,
-        characterFullPath,
-        characterName,
-        imageUrl,
+        characterId: primaryChar.characterId,
+        characterFullPath: primaryChar.characterFullPath,
+        characterName: primaryChar.characterName,
+        imageUrl: primaryChar.imageUrl,
         messageCount,
         updatedAt: chat.updated_at || chat.created_at || null,
         summary: String(chat.summary || '').trim(),
-        characterDeleted: Boolean(!activeChar && removedChar),
+        characterDeleted: primaryChar.characterDeleted,
+        isGroup,
+        characters: chatCharacters,
     };
 }
 
@@ -1037,7 +1211,7 @@ export function normalizeChubChatItem(chat) {
  * Converts a Chub v2 chat payload ({ chat, chatMessages }) into SillyTavern JSONL text and metadata.
  * @param {any} chatPayload Chub chat v2 payload
  * @param {{ userName?: string }} [options] Conversion options
- * @returns {{ jsonl: string, chatId: string, title: string, characterId: string, characterFullPath: string, characterName: string, characterDeleted: boolean, messageCount: number }}
+ * @returns {{ jsonl: string, header: object, messages: object[], chatId: string, title: string, isGroup: boolean, characters: ReturnType<typeof extractChubChatCharacters>, characterId: string, characterFullPath: string, characterName: string, characterDeleted: boolean, messageCount: number }}
  */
 export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You' } = {}) {
     const chat = chatPayload?.chat;
@@ -1049,19 +1223,6 @@ export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You
             code: 'UPSTREAM_ERROR',
         });
     }
-
-    const primaryCharId = chat.character_id != null ? String(chat.character_id) : '';
-    const activeChar = (primaryCharId && chat.characters?.[primaryCharId])
-        || (chat.characters && Object.values(chat.characters)[0])
-        || null;
-    const removedChar = (primaryCharId && chat.removed_characters?.[primaryCharId])
-        || (chat.removed_characters && Object.values(chat.removed_characters)[0])
-        || null;
-    const primaryChar = activeChar || removedChar || {};
-
-    const characterName = String(primaryChar.name || 'Character').trim() || 'Character';
-    const characterFullPath = String(primaryChar.full_path || primaryChar.fullPath || '').trim();
-    const title = String(chat.name || '').trim() || characterName;
 
     const allMessages = Object.values(chatMessages)
         .filter(msg => msg && typeof msg === 'object' && msg.id != null)
@@ -1082,27 +1243,65 @@ export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You
     }
 
     const mainMessages = allMessages.filter(msg => Boolean(msg.is_main));
+    const chatCharacters = extractChubChatCharacters(chat, mainMessages);
+    const primaryChar = chatCharacters[0] || {
+        characterId: chat.character_id != null ? String(chat.character_id).trim() : '',
+        characterFullPath: '',
+        characterName: String(chat.character_name || '').trim() || 'Character',
+        imageUrl: '',
+        characterDeleted: false,
+        isPrimary: true,
+    };
+
+    const isGroup = Boolean(chat.is_group || chatCharacters.length > 1);
+    const fallbackTitle = isGroup
+        ? chatCharacters.map(c => c.characterName).filter(Boolean).join(', ') || primaryChar.characterName
+        : primaryChar.characterName;
+    const title = String(chat.name || '').trim() || fallbackTitle;
+
+    /** @type {Map<string, typeof primaryChar>} */
+    const charById = new Map();
+    for (const charEntry of chatCharacters) {
+        if (charEntry.characterId) {
+            charById.set(charEntry.characterId, charEntry);
+        }
+    }
+
     const header = {
         user_name: userName,
-        character_name: characterName,
+        character_name: isGroup ? title : primaryChar.characterName,
         create_date: chat.created_at || new Date().toISOString(),
         chat_metadata: {
             chub_chat_id: String(chat.id ?? ''),
-            ...(primaryCharId ? { chub_character_id: primaryCharId } : {}),
-            ...(characterFullPath ? { chub_full_path: characterFullPath } : {}),
+            ...(primaryChar.characterId ? { chub_character_id: primaryChar.characterId } : {}),
+            ...(primaryChar.characterFullPath ? { chub_full_path: primaryChar.characterFullPath } : {}),
+            ...(isGroup ? {
+                chub_is_group: true,
+                chub_characters: chatCharacters.map(c => ({
+                    characterId: c.characterId,
+                    characterFullPath: c.characterFullPath,
+                    characterName: c.characterName,
+                    characterDeleted: c.characterDeleted,
+                })),
+            } : {}),
         },
     };
 
     const lines = [JSON.stringify(header)];
+    const structuredMessages = [];
 
     for (const msg of mainMessages) {
         const isBot = Boolean(msg.is_bot);
+        const rawSpeakerId = msg.speaker_id != null ? String(msg.speaker_id).trim() : '';
+        const validSpeakerId = rawSpeakerId && rawSpeakerId !== '-1' && rawSpeakerId !== '0' ? rawSpeakerId : '';
         const speakerMeta = isBot
-            ? (chat.characters?.[msg.speaker_id] || chat.removed_characters?.[msg.speaker_id] || primaryChar)
+            ? (charById.get(validSpeakerId) || primaryChar)
             : null;
         const speakerName = isBot
-            ? (String(speakerMeta?.name || characterName).trim() || characterName)
+            ? (String(speakerMeta?.characterName || msg.speaker_name || msg.name || primaryChar.characterName).trim() || primaryChar.characterName)
             : userName;
+        const speakerCharacterId = isBot ? (speakerMeta?.characterId || validSpeakerId || primaryChar.characterId || '') : '';
+        const speakerFullPath = isBot ? (speakerMeta?.characterFullPath || '') : '';
 
         const content = String(msg.message ?? '');
         let swipes = [content];
@@ -1118,7 +1317,7 @@ export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You
             }
         }
 
-        lines.push(JSON.stringify({
+        const baseMessage = {
             name: speakerName,
             is_user: !isBot,
             is_system: false,
@@ -1126,17 +1325,28 @@ export function buildSillyTavernJsonlFromChubChat(chatPayload, { userName = 'You
             mes: content,
             swipes,
             swipe_id: swipeId,
-        }));
+        };
+
+        lines.push(JSON.stringify(baseMessage));
+        structuredMessages.push({
+            ...baseMessage,
+            ...(isBot && speakerCharacterId ? { speakerCharacterId } : {}),
+            ...(isBot && speakerFullPath ? { speakerFullPath } : {}),
+        });
     }
 
     return {
         jsonl: lines.join('\n'),
+        header,
+        messages: structuredMessages,
         chatId: String(chat.id ?? ''),
         title,
-        characterId: primaryCharId,
-        characterFullPath,
-        characterName,
-        characterDeleted: Boolean(!activeChar && removedChar),
+        isGroup,
+        characters: chatCharacters,
+        characterId: primaryChar.characterId,
+        characterFullPath: primaryChar.characterFullPath,
+        characterName: primaryChar.characterName,
+        characterDeleted: primaryChar.characterDeleted,
         messageCount: mainMessages.length,
     };
 }
@@ -1230,29 +1440,60 @@ async function fetchChubChatExport(token, chatId, { userName = 'You' } = {}) {
         }
     }
 
-    const converted = buildSillyTavernJsonlFromChubChat(
-        { ...json, chatMessages },
-        { userName },
-    );
+    let enrichedChat = json?.chat;
+    if (enrichedChat && typeof enrichedChat === 'object') {
+        const mainMessages = Object.values(chatMessages).filter(msg => msg && typeof msg === 'object' && msg.is_main);
+        const discoveredChars = extractChubChatCharacters(enrichedChat, mainMessages);
+        const charsNeedingLookup = discoveredChars.filter(
+            char => !char.characterDeleted && char.characterId && !char.characterFullPath,
+        );
 
-    // Resolve character fullPath by numeric character ID if omitted in chat metadata
-    if (!converted.characterFullPath && converted.characterId && !converted.characterDeleted) {
-        try {
-            const charResp = await fetchWithTimeout(
-                `https://gateway.chub.ai/api/characters/${encodeURIComponent(converted.characterId)}`,
-                { method: 'GET', headers },
-            );
-            const { json: charJson } = await parseJsonSafe(charResp);
-            const resolvedPath = String(charJson?.node?.fullPath || '').trim();
-            if (charResp.ok && resolvedPath) {
-                converted.characterFullPath = resolvedPath;
-            }
-        } catch (error) {
-            console.warn(`Failed to look up Chub character ${converted.characterId}:`, error);
+        if (charsNeedingLookup.length > 0) {
+            const activeMap = Object.fromEntries(toChubCharacterEntries(enrichedChat.characters));
+            const removedMap = Object.fromEntries(toChubCharacterEntries(enrichedChat.removed_characters));
+
+            await Promise.all(charsNeedingLookup.map(async (char) => {
+                try {
+                    const charResp = await fetchWithTimeout(
+                        `https://gateway.chub.ai/api/characters/${encodeURIComponent(char.characterId)}`,
+                        { method: 'GET', headers },
+                    );
+                    if (charResp.status === 404 || charResp.status === 410) {
+                        const existing = activeMap[char.characterId] || removedMap[char.characterId] || { id: char.characterId, name: char.characterName };
+                        delete activeMap[char.characterId];
+                        removedMap[char.characterId] = { ...existing, is_deleted: true };
+                        return;
+                    }
+                    const { json: charJson } = await parseJsonSafe(charResp);
+                    const node = charJson?.node;
+                    const resolvedPath = String(node?.fullPath || '').trim();
+                    if (charResp.ok && node && resolvedPath) {
+                        const existing = activeMap[char.characterId] || {};
+                        activeMap[char.characterId] = {
+                            ...existing,
+                            id: existing.id ?? node.id ?? char.characterId,
+                            name: existing.name || node.name || char.characterName,
+                            full_path: resolvedPath,
+                            avatar_url: existing.avatar_url || existing.avatar || node.avatar_url || node.max_res_url || '',
+                        };
+                    }
+                } catch (error) {
+                    console.warn(`Failed to look up Chub character ${char.characterId}:`, error);
+                }
+            }));
+
+            enrichedChat = {
+                ...enrichedChat,
+                characters: activeMap,
+                removed_characters: removedMap,
+            };
         }
     }
 
-    return converted;
+    return buildSillyTavernJsonlFromChubChat(
+        { ...json, chat: enrichedChat, chatMessages },
+        { userName },
+    );
 }
 
 /**
