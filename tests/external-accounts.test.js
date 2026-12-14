@@ -423,6 +423,56 @@ describe('Chub chat normalization and JSONL conversion', () => {
         expect(extracted.find(c => c.characterId === '50').characterName).toBe('Delta');
     });
 
+    test('extractChubChatCharacters excludes user and persona entries so solo and group counts stay accurate', () => {
+        const soloWithUserSlot = externalAccounts.normalizeChubChatItem({
+            id: 601,
+            name: 'Solo Chat',
+            character_id: 77,
+            characters: {
+                '-1': { id: -1, name: 'You' },
+                '0': { id: 0, name: 'System' },
+                '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+            },
+        });
+        expect(soloWithUserSlot.isGroup).toBe(false);
+        expect(soloWithUserSlot.characters).toHaveLength(1);
+        expect(soloWithUserSlot.characters[0].characterId).toBe('77');
+
+        const groupWithPersona = externalAccounts.normalizeChubChatItem({
+            id: 602,
+            name: 'Trio Chat',
+            character_id: 77,
+            persona_id: 999,
+            characters: {
+                '-1': { id: -1, name: 'You' },
+                '999': { id: 999, name: 'My Persona', full_path: 'personas/user/my-persona' },
+                '888': { id: 888, name: 'Alt Persona', is_persona: true },
+                '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+                '78': { id: 78, name: 'Kael', full_path: 'author/kael' },
+                '79': { id: 79, name: 'Aria', full_path: 'author/aria' },
+            },
+        });
+        expect(groupWithPersona.isGroup).toBe(true);
+        expect(groupWithPersona.characters.map(c => c.characterId)).toEqual(['77', '78', '79']);
+
+        const soloWithUserSpeakerOnly = externalAccounts.buildSillyTavernJsonlFromChubChat({
+            chat: {
+                id: 603,
+                character_id: 77,
+                characters: {
+                    '77': { id: 77, name: 'Lyra', full_path: 'author/lyra' },
+                    '555': { id: 555, name: 'Traveler' },
+                },
+            },
+            chatMessages: {
+                '1': { id: 1, parent_id: null, is_bot: true, is_main: true, speaker_id: 77, message: 'Hi!' },
+                '2': { id: 2, parent_id: 1, is_bot: false, is_main: true, speaker_id: 555, message: 'Hey!' },
+            },
+        }, { userName: 'Traveler' });
+        expect(soloWithUserSpeakerOnly.isGroup).toBe(false);
+        expect(soloWithUserSpeakerOnly.characters.map(c => c.characterId)).toEqual(['77']);
+    });
+
     test('imports jsonl chat even when the character chat directory does not yet exist', async () => {
         const uploadsDir = path.join(tempDir, 'uploads');
         fs.mkdirSync(uploadsDir, { recursive: true });

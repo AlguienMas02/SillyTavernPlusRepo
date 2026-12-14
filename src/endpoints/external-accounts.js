@@ -1033,8 +1033,88 @@ function normalizeChubChatCharacterEntry(rawChar, fallbackId = '', { characterDe
 }
 
 /**
+ * Checks whether a Chub character map entry represents a non-bot participant (user, persona, or system)
+ * rather than an actual character card.
+ * @param {any} rawChar Raw Chub character object
+ * @param {string} key Map key / ID
+ * @param {any} chat Parent Chub chat object
+ * @param {Set<string>} userSpeakerIds Speaker IDs seen on non-bot (user) messages
+ * @param {Set<string>} botSpeakerIds Speaker IDs seen on bot messages
+ * @returns {boolean} True if this entry is a user/persona placeholder and should be excluded from character cards
+ */
+function isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds) {
+    const primaryCharId = chat?.character_id != null ? String(chat.character_id).trim() : '';
+    const idStr = rawChar?.id != null ? String(rawChar.id).trim() : String(key || '').trim();
+    const keyLower = String(key || '').trim().toLowerCase();
+
+    if (keyLower === '-1' || keyLower === '0' || keyLower === 'user' || keyLower === 'persona') {
+        return true;
+    }
+
+    if (idStr) {
+        const numericId = Number(idStr);
+        if (Number.isFinite(numericId) && numericId <= 0) {
+            return true;
+        }
+    }
+
+    if (
+        rawChar?.is_user === true
+        || rawChar?.isUser === true
+        || rawChar?.is_persona === true
+        || rawChar?.isPersona === true
+        || rawChar?.persona === true
+        || rawChar?.is_you === true
+        || rawChar?.isYou === true
+        || rawChar?.is_bot === false
+        || rawChar?.isBot === false
+    ) {
+        return true;
+    }
+
+    const kind = String(
+        rawChar?.type
+        || rawChar?.role
+        || rawChar?.projectSpace
+        || rawChar?.project_space
+        || '',
+    ).trim().toLowerCase();
+    if (kind === 'user' || kind === 'persona' || kind === 'personas' || kind === 'system') {
+        return true;
+    }
+
+    const fullPath = String(rawChar?.full_path || rawChar?.fullPath || '').trim().toLowerCase();
+    if (fullPath.startsWith('personas/')) {
+        return true;
+    }
+
+    const avatarUrl = String(rawChar?.avatar_url || rawChar?.avatar || rawChar?.max_res_url || '').trim().toLowerCase();
+    if (avatarUrl.includes('/personas/')) {
+        return true;
+    }
+
+    const personaId = chat?.persona_id != null
+        ? String(chat.persona_id).trim()
+        : (chat?.persona?.id != null ? String(chat.persona.id).trim() : '');
+    const userPersonaId = chat?.user_persona_id != null ? String(chat.user_persona_id).trim() : '';
+    const chatUserId = chat?.user_id != null ? String(chat.user_id).trim() : '';
+    if (idStr && idStr !== primaryCharId && ((personaId && idStr === personaId) || (userPersonaId && idStr === userPersonaId))) {
+        return true;
+    }
+    if (idStr && idStr !== primaryCharId && chatUserId && idStr === chatUserId && !fullPath) {
+        return true;
+    }
+
+    if (idStr && idStr !== primaryCharId && userSpeakerIds.has(idStr) && !botSpeakerIds.has(idStr)) {
+        return true;
+    }
+
+    return false;
+}
+
+/**
  * Extracts all unique character descriptors participating in a Chub chat (active, removed, and message speakers).
- * Places the primary character first.
+ * Excludes user/persona placeholders (e.g. speaker_id -1 / 0) and places the primary character first.
  * @param {any} chat Raw Chub chat object
  * @param {any[]} [messages=[]] Optional list of chat messages to discover additional speaker IDs
  * @returns {Array<{ characterId: string, characterFullPath: string, characterName: string, imageUrl: string, characterDeleted: boolean, isPrimary: boolean }>}
@@ -1045,6 +1125,30 @@ export function extractChubChatCharacters(chat, messages = []) {
     }
 
     const primaryCharId = chat.character_id != null ? String(chat.character_id).trim() : '';
+    const personaId = chat.persona_id != null
+        ? String(chat.persona_id).trim()
+        : (chat.persona?.id != null ? String(chat.persona.id).trim() : '');
+    const userPersonaId = chat.user_persona_id != null ? String(chat.user_persona_id).trim() : '';
+
+    /** @type {Set<string>} */
+    const userSpeakerIds = new Set();
+    /** @type {Set<string>} */
+    const botSpeakerIds = new Set();
+    for (const msg of messages) {
+        if (!msg || typeof msg !== 'object') {
+            continue;
+        }
+        const speakerId = msg.speaker_id != null ? String(msg.speaker_id).trim() : '';
+        if (!speakerId) {
+            continue;
+        }
+        if (msg.is_bot) {
+            botSpeakerIds.add(speakerId);
+        } else {
+            userSpeakerIds.add(speakerId);
+        }
+    }
+
     /** @type {Map<string, ReturnType<typeof normalizeChubChatCharacterEntry>>} */
     const byKey = new Map();
 
@@ -1071,11 +1175,17 @@ export function extractChubChatCharacters(chat, messages = []) {
     };
 
     for (const [key, rawChar] of toChubCharacterEntries(chat.characters)) {
+        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds)) {
+            continue;
+        }
         const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: false });
         addEntry(entry);
     }
 
     for (const [key, rawChar] of toChubCharacterEntries(chat.removed_characters)) {
+        if (isChubNonBotParticipant(rawChar, key, chat, userSpeakerIds, botSpeakerIds)) {
+            continue;
+        }
         const entry = normalizeChubChatCharacterEntry(rawChar, key, { characterDeleted: true });
         addEntry(entry);
     }
@@ -1083,7 +1193,14 @@ export function extractChubChatCharacters(chat, messages = []) {
     if (Array.isArray(chat.character_ids)) {
         for (const rawId of chat.character_ids) {
             const idStr = rawId != null ? String(rawId).trim() : '';
-            if (!idStr || idStr === '-1' || idStr === '0' || byKey.has(`id:${idStr}`)) {
+            const numId = Number(idStr);
+            if (
+                !idStr
+                || (Number.isFinite(numId) && numId <= 0)
+                || (idStr !== primaryCharId && ((personaId && idStr === personaId) || (userPersonaId && idStr === userPersonaId)))
+                || (idStr !== primaryCharId && userSpeakerIds.has(idStr) && !botSpeakerIds.has(idStr))
+                || byKey.has(`id:${idStr}`)
+            ) {
                 continue;
             }
             addEntry({
@@ -1102,7 +1219,8 @@ export function extractChubChatCharacters(chat, messages = []) {
             continue;
         }
         const speakerId = msg.speaker_id != null ? String(msg.speaker_id).trim() : '';
-        if (!speakerId || speakerId === '-1' || speakerId === '0' || byKey.has(`id:${speakerId}`)) {
+        const numSpeaker = Number(speakerId);
+        if (!speakerId || (Number.isFinite(numSpeaker) && numSpeaker <= 0) || byKey.has(`id:${speakerId}`)) {
             continue;
         }
         addEntry({
@@ -1115,7 +1233,7 @@ export function extractChubChatCharacters(chat, messages = []) {
         });
     }
 
-    if (primaryCharId && !byKey.has(`id:${primaryCharId}`)) {
+    if (primaryCharId && !(Number.isFinite(Number(primaryCharId)) && Number(primaryCharId) <= 0) && !byKey.has(`id:${primaryCharId}`)) {
         addEntry({
             characterId: primaryCharId,
             characterFullPath: '',
@@ -1467,6 +1585,12 @@ async function fetchChubChatExport(token, chatId, { userName = 'You' } = {}) {
                     const { json: charJson } = await parseJsonSafe(charResp);
                     const node = charJson?.node;
                     const resolvedPath = String(node?.fullPath || '').trim();
+                    const nodeSpace = String(node?.projectSpace || '').trim().toLowerCase();
+                    if (charResp.ok && node && (nodeSpace === 'personas' || resolvedPath.toLowerCase().startsWith('personas/'))) {
+                        delete activeMap[char.characterId];
+                        delete removedMap[char.characterId];
+                        return;
+                    }
                     if (charResp.ok && node && resolvedPath) {
                         const existing = activeMap[char.characterId] || {};
                         activeMap[char.characterId] = {
